@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <emscripten/bind.h>
 #include <spdlog/spdlog.h>
@@ -837,6 +838,7 @@ struct BulkTextData
 {
     std::vector<uint8_t> bytes;
     std::vector<uint32_t> offsets = {0};
+    std::unordered_map<std::string, uint32_t> indices;
 };
 
 struct BulkLinesData
@@ -853,9 +855,15 @@ struct BulkLinesData
 
 uint32_t AppendBulkText(BulkTextData &values, std::string_view value)
 {
+    std::string key(value);
+    auto existing = values.indices.find(key);
+    if (existing != values.indices.end())
+        return existing->second;
+
     uint32_t index = static_cast<uint32_t>(values.offsets.size() - 1);
-    values.bytes.insert(values.bytes.end(), value.begin(), value.end());
+    values.bytes.insert(values.bytes.end(), key.begin(), key.end());
     values.offsets.push_back(static_cast<uint32_t>(values.bytes.size()));
+    values.indices.emplace(std::move(key), index);
     return index;
 }
 
