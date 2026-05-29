@@ -103,6 +103,17 @@ export interface RawLineData {
   arguments: any[];
 }
 
+export interface BulkLinesData {
+  lineData: Uint32Array;
+  tokenTypes: Uint8Array;
+  tokenValues: Int32Array;
+  refs: Uint32Array;
+  ints: Int32Array;
+  reals: string[];
+  strings: string[];
+  typedValues: Uint32Array;
+}
+
 export interface PlacedGeometry {
   color: Color;
   geometryExpressID: number;
@@ -1043,6 +1054,189 @@ export class IfcAPI {
         }
       }
     });
+  }
+
+  /**
+   * Gets bulk line transport data for a list of express IDs.
+   * @param modelID Model handle retrieved by OpenModel
+   * @param expressIDs List of express IDs to read
+   * @returns Bulk line transport data
+   */
+  GetBulkLinesData(
+    modelID: number,
+    expressIDs: Array<number>
+  ): BulkLinesData {
+    return this.wasmModule.GetBulkLinesData(
+      modelID,
+      expressIDs
+    ) as BulkLinesData;
+  }
+
+  GetBulkLines(modelID: number, expressIDs: Array<number>): any[] {
+    const bulkLineData = this.GetBulkLinesData(modelID, expressIDs);
+    return this.GetLinesFromBulkLinesData(modelID, bulkLineData);
+  }
+
+  /** @ignore */
+  GetLinesFromBulkLinesData(
+    modelID: number,
+    bulkLineData: BulkLinesData
+  ): any[] {
+    const outputLineData = [];
+    const schema = this.modelSchemaList[modelID];
+
+    for (let offset = 0; offset < bulkLineData.lineData.length; offset += 4) {
+      const expressID = bulkLineData.lineData[offset];
+      const entityType = bulkLineData.lineData[offset + 1];
+      const argStart = bulkLineData.lineData[offset + 2];
+      const argEnd = bulkLineData.lineData[offset + 3];
+      const args = this.DecodeBulkTokenRange(
+        bulkLineData,
+        argStart,
+        argEnd,
+        false,
+        false
+      ).value;
+
+      let lineData;
+      try {
+        lineData = FromRawLineData[schema][entityType](args);
+        lineData.expressID = expressID;
+      } catch (e) {
+        Log.error("Invalid IFC Line:" + expressID);
+        throw e;
+      }
+
+      outputLineData.push(lineData);
+    }
+
+    return outputLineData;
+  }
+
+  private DecodeBulkTokenRange(
+    bulkLineData: BulkLinesData,
+    start: number,
+    end: number,
+    inObject: boolean,
+    inList: boolean
+  ): { value: any; next: number } {
+    const args = [];
+    let cursor = start;
+
+    while (cursor < end) {
+      if (bulkLineData.tokenTypes[cursor] === SET_END) {
+        return {
+          value: this.FinalizeBulkArguments(args, inObject, inList),
+          next: cursor + 1,
+        };
+      }
+
+      const decoded = this.DecodeBulkToken(
+        bulkLineData,
+        cursor,
+        end,
+        inObject
+      );
+      args.push(decoded.value);
+      cursor = decoded.next;
+    }
+
+    return {
+      value: this.FinalizeBulkArguments(args, inObject, inList),
+      next: cursor,
+    };
+  }
+
+  private DecodeBulkToken(
+    bulkLineData: BulkLinesData,
+    offset: number,
+    end: number,
+    inObject: boolean
+  ): { value: any; next: number } {
+    const tokenType = bulkLineData.tokenTypes[offset];
+    const tokenValue = bulkLineData.tokenValues[offset];
+
+    switch (tokenType) {
+      case EMPTY:
+        return { value: null, next: offset + 1 };
+      case SET_BEGIN:
+        return this.DecodeBulkTokenRange(
+          bulkLineData,
+          offset + 1,
+          end,
+          false,
+          true
+        );
+      case LABEL: {
+        const typedValueOffset = tokenValue * 3;
+        const typecode = bulkLineData.typedValues[typedValueOffset];
+        const valueStart = bulkLineData.typedValues[typedValueOffset + 1];
+        const valueEnd = bulkLineData.typedValues[typedValueOffset + 2];
+        const value = this.DecodeBulkTokenRange(
+          bulkLineData,
+          valueStart,
+          valueEnd,
+          true,
+          false
+        ).value;
+
+        return {
+          value: { type: LABEL, typecode, value },
+          next: Math.max(offset + 1, valueEnd),
+        };
+      }
+      case STRING:
+      case ENUM:
+      case REAL:
+      case INTEGER:
+      case REF: {
+        const value = this.DecodeBulkScalarValue(
+          bulkLineData,
+          tokenType,
+          tokenValue
+        );
+        if (inObject) return { value, next: offset + 1 };
+        return { value: { type: tokenType, value }, next: offset + 1 };
+      }
+      default:
+        return { value: undefined, next: offset + 1 };
+    }
+  }
+
+  private DecodeBulkScalarValue(
+    bulkLineData: BulkLinesData,
+    tokenType: number,
+    tokenValue: number
+  ): any {
+    switch (tokenType) {
+      case STRING:
+        return bulkLineData.strings[tokenValue];
+      case ENUM: {
+        const value = bulkLineData.strings[tokenValue];
+        if (value === "T") return true;
+        if (value === "F") return false;
+        if (value === "U") return undefined;
+        return value;
+      }
+      case REAL:
+        return bulkLineData.reals[tokenValue];
+      case INTEGER:
+        return bulkLineData.ints[tokenValue];
+      case REF:
+        return bulkLineData.refs[tokenValue];
+      default:
+        return undefined;
+    }
+  }
+
+  private FinalizeBulkArguments(
+    args: any[],
+    inObject: boolean,
+    inList: boolean
+  ): any {
+    if (args.length === 0 && !inList) return null;
+    if (args.length === 1 && inObject) return args[0];
+    return args;
   }
 
   /** @ignore */

@@ -8,6 +8,7 @@
 #include <stack>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <emscripten/bind.h>
 #include <spdlog/spdlog.h>
 #include "../web-ifc/modelmanager/ModelManager.h"
@@ -831,6 +832,209 @@ emscripten::val GetLines(uint32_t modelID, emscripten::val expressIDs)
     return result;
 }
 
+struct BulkLinesData
+{
+    std::vector<uint32_t> lineData;
+    std::vector<uint8_t> tokenTypes;
+    std::vector<int32_t> tokenValues;
+    std::vector<uint32_t> refs;
+    std::vector<int32_t> ints;
+    std::vector<std::string> reals;
+    std::vector<std::string> strings;
+    std::vector<uint32_t> typedValues;
+};
+
+uint32_t AppendBulkString(std::vector<std::string> &values, std::string value)
+{
+    values.push_back(std::move(value));
+    return static_cast<uint32_t>(values.size() - 1);
+}
+
+uint32_t AppendBulkToken(BulkLinesData &data, webifc::parsing::IfcTokenType type, int32_t value)
+{
+    data.tokenTypes.push_back(static_cast<uint8_t>(type));
+    data.tokenValues.push_back(value);
+    return static_cast<uint32_t>(data.tokenTypes.size() - 1);
+}
+
+void AppendBulkArgs(uint32_t modelID, BulkLinesData &data)
+{
+    auto loader = manager.GetIfcLoader(modelID);
+    bool endOfRange = false;
+
+    while (!loader->IsAtEnd() && !endOfRange)
+    {
+        webifc::parsing::IfcTokenType t = loader->GetTokenType();
+
+        switch (t)
+        {
+        case webifc::parsing::IfcTokenType::LINE_END:
+        case webifc::parsing::IfcTokenType::SET_END:
+        {
+            endOfRange = true;
+            break;
+        }
+        case webifc::parsing::IfcTokenType::EMPTY:
+        {
+            AppendBulkToken(data, t, -1);
+            break;
+        }
+        case webifc::parsing::IfcTokenType::SET_BEGIN:
+        {
+            AppendBulkToken(data, t, -1);
+            AppendBulkArgs(modelID, data);
+            AppendBulkToken(data, webifc::parsing::IfcTokenType::SET_END, -1);
+            break;
+        }
+        case webifc::parsing::IfcTokenType::LABEL:
+        {
+            loader->StepBack();
+            auto label = loader->GetStringArgument();
+            auto typeCode = manager.GetSchemaManager().IfcTypeToTypeCode(label);
+            auto labelToken = AppendBulkToken(data, t, -1);
+            auto typedValueIndex = static_cast<uint32_t>(data.typedValues.size() / 3);
+
+            loader->GetTokenType();
+            auto valueStart = static_cast<uint32_t>(data.tokenTypes.size());
+            AppendBulkArgs(modelID, data);
+            auto valueEnd = static_cast<uint32_t>(data.tokenTypes.size());
+
+            data.typedValues.push_back(typeCode);
+            data.typedValues.push_back(valueStart);
+            data.typedValues.push_back(valueEnd);
+            data.tokenValues[labelToken] = static_cast<int32_t>(typedValueIndex);
+            break;
+        }
+        case webifc::parsing::IfcTokenType::STRING:
+        {
+            loader->StepBack();
+            auto valueIndex = AppendBulkString(data.strings, loader->GetDecodedStringArgument());
+            AppendBulkToken(data, t, static_cast<int32_t>(valueIndex));
+            break;
+        }
+        case webifc::parsing::IfcTokenType::ENUM:
+        {
+            loader->StepBack();
+            std::string_view value = loader->GetStringArgument();
+            auto valueIndex = AppendBulkString(data.strings, std::string(value));
+            AppendBulkToken(data, t, static_cast<int32_t>(valueIndex));
+            break;
+        }
+        case webifc::parsing::IfcTokenType::REAL:
+        {
+            loader->StepBack();
+            std::string_view value = loader->GetDoubleArgumentAsString();
+            auto valueIndex = AppendBulkString(data.reals, std::string(value));
+            AppendBulkToken(data, t, static_cast<int32_t>(valueIndex));
+            break;
+        }
+        case webifc::parsing::IfcTokenType::INTEGER:
+        {
+            loader->StepBack();
+            long value = loader->GetIntArgument();
+            data.ints.push_back(static_cast<int32_t>(value));
+            AppendBulkToken(data, t, static_cast<int32_t>(data.ints.size() - 1));
+            break;
+        }
+        case webifc::parsing::IfcTokenType::REF:
+        {
+            loader->StepBack();
+            uint32_t value = loader->GetRefArgument();
+            data.refs.push_back(value);
+            AppendBulkToken(data, t, static_cast<int32_t>(data.refs.size() - 1));
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+emscripten::val ToUint8Array(const std::vector<uint8_t> &values)
+{
+    if (values.empty())
+        return emscripten::val::global("Uint8Array").new_(0);
+    auto view = emscripten::val(emscripten::typed_memory_view(values.size(), values.data()));
+    return emscripten::val::global("Uint8Array").new_(view);
+}
+
+emscripten::val ToUint32Array(const std::vector<uint32_t> &values)
+{
+    if (values.empty())
+        return emscripten::val::global("Uint32Array").new_(0);
+    auto view = emscripten::val(emscripten::typed_memory_view(values.size(), values.data()));
+    return emscripten::val::global("Uint32Array").new_(view);
+}
+
+emscripten::val ToInt32Array(const std::vector<int32_t> &values)
+{
+    if (values.empty())
+        return emscripten::val::global("Int32Array").new_(0);
+    auto view = emscripten::val(emscripten::typed_memory_view(values.size(), values.data()));
+    return emscripten::val::global("Int32Array").new_(view);
+}
+
+emscripten::val ToJSStringArray(const std::vector<std::string> &values)
+{
+    auto result = emscripten::val::array();
+    for (size_t i = 0; i < values.size(); i++)
+        result.set(i, values[i]);
+    return result;
+}
+
+void SetBulkResultFields(emscripten::val result, const BulkLinesData &data)
+{
+    result.set("lineData", ToUint32Array(data.lineData));
+    result.set("tokenTypes", ToUint8Array(data.tokenTypes));
+    result.set("tokenValues", ToInt32Array(data.tokenValues));
+    result.set("refs", ToUint32Array(data.refs));
+    result.set("ints", ToInt32Array(data.ints));
+    result.set("reals", ToJSStringArray(data.reals));
+    result.set("strings", ToJSStringArray(data.strings));
+    result.set("typedValues", ToUint32Array(data.typedValues));
+}
+
+emscripten::val GetBulkLinesData(uint32_t modelID, emscripten::val expressIDs)
+{
+    BulkLinesData data;
+    auto result = emscripten::val::object();
+
+    if (!manager.IsModelOpen(modelID))
+    {
+        SetBulkResultFields(result, data);
+        return result;
+    }
+
+    auto loader = manager.GetIfcLoader(modelID);
+    uint32_t size = expressIDs["length"].as<uint32_t>();
+    data.lineData.reserve(size * 4);
+
+    for (size_t x = 0; x < size; x++)
+    {
+        uint32_t expressID = expressIDs[x].as<uint32_t>();
+        if (!loader->IsValidExpressID(expressID))
+            continue;
+
+        uint32_t lineType = loader->GetLineType(expressID);
+        if (lineType == 0)
+            continue;
+
+        loader->MoveToArgumentOffset(expressID, 0);
+
+        auto argStart = static_cast<uint32_t>(data.tokenTypes.size());
+        AppendBulkArgs(modelID, data);
+        auto argEnd = static_cast<uint32_t>(data.tokenTypes.size());
+
+        data.lineData.push_back(expressID);
+        data.lineData.push_back(lineType);
+        data.lineData.push_back(argStart);
+        data.lineData.push_back(argEnd);
+    }
+
+    SetBulkResultFields(result, data);
+    return result;
+}
+
 uint32_t GetLineType(uint32_t modelID, uint32_t expressID)
 {
     return manager.IsModelOpen(modelID) ? manager.GetIfcLoader(modelID)->GetLineType(expressID) : 0;
@@ -1164,6 +1368,7 @@ EMSCRIPTEN_BINDINGS(my_module)
     emscripten::function("StreamAllMeshesWithTypes", &StreamAllMeshesWithTypesVal);
     emscripten::function("GetLine", &GetLine);
     emscripten::function("GetLines", &GetLines);
+    emscripten::function("GetBulkLinesData", &GetBulkLinesData);
     emscripten::function("GetLineType", &GetLineType);
     emscripten::function("GetHeaderLine", &GetHeaderLine);
     emscripten::function("WriteLine", &WriteLine);
