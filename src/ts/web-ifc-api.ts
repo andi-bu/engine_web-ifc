@@ -109,8 +109,10 @@ export interface BulkLinesData {
   tokenValues: Int32Array;
   refs: Uint32Array;
   ints: Int32Array;
-  reals: string[];
-  strings: string[];
+  realBytes: Uint8Array;
+  realOffsets: Uint32Array;
+  stringBytes: Uint8Array;
+  stringOffsets: Uint32Array;
   typedValues: Uint32Array;
 }
 
@@ -358,6 +360,7 @@ export class IfcAPI {
   wasmModule: undefined | any = undefined;
   private wasmPath: string = "";
   private isWasmPathAbsolute = false;
+  private bulkTextDecoder = new TextDecoder();
 
   private modelSchemaList: Array<number> = [];
   private modelSchemaNameList: Array<string> = [];
@@ -1210,16 +1213,28 @@ export class IfcAPI {
   ): any {
     switch (tokenType) {
       case STRING:
-        return bulkLineData.strings[tokenValue];
+        return this.DecodeBulkText(
+          bulkLineData.stringBytes,
+          bulkLineData.stringOffsets,
+          tokenValue
+        );
       case ENUM: {
-        const value = bulkLineData.strings[tokenValue];
+        const value = this.DecodeBulkText(
+          bulkLineData.stringBytes,
+          bulkLineData.stringOffsets,
+          tokenValue
+        );
         if (value === "T") return true;
         if (value === "F") return false;
         if (value === "U") return undefined;
         return value;
       }
       case REAL:
-        return bulkLineData.reals[tokenValue];
+        return this.DecodeBulkText(
+          bulkLineData.realBytes,
+          bulkLineData.realOffsets,
+          tokenValue
+        );
       case INTEGER:
         return bulkLineData.ints[tokenValue];
       case REF:
@@ -1227,6 +1242,17 @@ export class IfcAPI {
       default:
         return undefined;
     }
+  }
+
+  private DecodeBulkText(
+    bytes: Uint8Array,
+    offsets: Uint32Array,
+    index: number
+  ): string | undefined {
+    const start = offsets[index];
+    const end = offsets[index + 1];
+    if (start === undefined || end === undefined) return undefined;
+    return this.bulkTextDecoder.decode(bytes.subarray(start, end));
   }
 
   private FinalizeBulkArguments(

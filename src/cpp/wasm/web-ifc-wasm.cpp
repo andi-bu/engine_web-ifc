@@ -8,6 +8,7 @@
 #include <stack>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <emscripten/bind.h>
 #include <spdlog/spdlog.h>
@@ -832,6 +833,12 @@ emscripten::val GetLines(uint32_t modelID, emscripten::val expressIDs)
     return result;
 }
 
+struct BulkTextData
+{
+    std::vector<uint8_t> bytes;
+    std::vector<uint32_t> offsets = {0};
+};
+
 struct BulkLinesData
 {
     std::vector<uint32_t> lineData;
@@ -839,15 +846,17 @@ struct BulkLinesData
     std::vector<int32_t> tokenValues;
     std::vector<uint32_t> refs;
     std::vector<int32_t> ints;
-    std::vector<std::string> reals;
-    std::vector<std::string> strings;
+    BulkTextData reals;
+    BulkTextData strings;
     std::vector<uint32_t> typedValues;
 };
 
-uint32_t AppendBulkString(std::vector<std::string> &values, std::string value)
+uint32_t AppendBulkText(BulkTextData &values, std::string_view value)
 {
-    values.push_back(std::move(value));
-    return static_cast<uint32_t>(values.size() - 1);
+    uint32_t index = static_cast<uint32_t>(values.offsets.size() - 1);
+    values.bytes.insert(values.bytes.end(), value.begin(), value.end());
+    values.offsets.push_back(static_cast<uint32_t>(values.bytes.size()));
+    return index;
 }
 
 uint32_t AppendBulkToken(BulkLinesData &data, webifc::parsing::IfcTokenType type, int32_t value)
@@ -908,7 +917,8 @@ void AppendBulkArgs(uint32_t modelID, BulkLinesData &data)
         case webifc::parsing::IfcTokenType::STRING:
         {
             loader->StepBack();
-            auto valueIndex = AppendBulkString(data.strings, loader->GetDecodedStringArgument());
+            auto value = loader->GetDecodedStringArgument();
+            auto valueIndex = AppendBulkText(data.strings, value);
             AppendBulkToken(data, t, static_cast<int32_t>(valueIndex));
             break;
         }
@@ -916,7 +926,7 @@ void AppendBulkArgs(uint32_t modelID, BulkLinesData &data)
         {
             loader->StepBack();
             std::string_view value = loader->GetStringArgument();
-            auto valueIndex = AppendBulkString(data.strings, std::string(value));
+            auto valueIndex = AppendBulkText(data.strings, value);
             AppendBulkToken(data, t, static_cast<int32_t>(valueIndex));
             break;
         }
@@ -924,7 +934,7 @@ void AppendBulkArgs(uint32_t modelID, BulkLinesData &data)
         {
             loader->StepBack();
             std::string_view value = loader->GetDoubleArgumentAsString();
-            auto valueIndex = AppendBulkString(data.reals, std::string(value));
+            auto valueIndex = AppendBulkText(data.reals, value);
             AppendBulkToken(data, t, static_cast<int32_t>(valueIndex));
             break;
         }
@@ -974,13 +984,6 @@ emscripten::val ToInt32Array(const std::vector<int32_t> &values)
     return emscripten::val::global("Int32Array").new_(view);
 }
 
-emscripten::val ToJSStringArray(const std::vector<std::string> &values)
-{
-    auto result = emscripten::val::array();
-    for (size_t i = 0; i < values.size(); i++)
-        result.set(i, values[i]);
-    return result;
-}
 
 void SetBulkResultFields(emscripten::val result, const BulkLinesData &data)
 {
@@ -989,8 +992,10 @@ void SetBulkResultFields(emscripten::val result, const BulkLinesData &data)
     result.set("tokenValues", ToInt32Array(data.tokenValues));
     result.set("refs", ToUint32Array(data.refs));
     result.set("ints", ToInt32Array(data.ints));
-    result.set("reals", ToJSStringArray(data.reals));
-    result.set("strings", ToJSStringArray(data.strings));
+    result.set("realBytes", ToUint8Array(data.reals.bytes));
+    result.set("realOffsets", ToUint32Array(data.reals.offsets));
+    result.set("stringBytes", ToUint8Array(data.strings.bytes));
+    result.set("stringOffsets", ToUint32Array(data.strings.offsets));
     result.set("typedValues", ToUint32Array(data.typedValues));
 }
 
