@@ -1215,6 +1215,38 @@ export class IfcAPI {
     });
   }
 
+  /**
+   * As GetLines without flatten or inverse: the lines cross from wasm as one JSON string.
+   * @param modelID Model handle retrieved by OpenModel
+   * @param expressIDs List of express IDs to read
+   * @returns lineObjects
+   */
+  GetBulkLines(modelID: number, expressIDs: Array<number>): any[] {
+    const schema = FromRawLineData[this.modelSchemaList[modelID]];
+    const outputLineData = [];
+    for (const rawLineData of this.GetBulkRawLinesData(modelID, expressIDs)) {
+      if (rawLineData.ID === undefined) continue;
+      let lineData;
+      try {
+        lineData = schema[rawLineData.type](rawLineData.arguments);
+        lineData.expressID = rawLineData.ID;
+      } catch (e) {
+        Log.error("Invalid IFC Line:" + rawLineData.ID);
+        throw e;
+      }
+      outputLineData.push(lineData);
+    }
+    return outputLineData;
+  }
+
+  /** As GetRawLinesData, transferred as one JSON string. */
+  GetBulkRawLinesData(
+    modelID: number,
+    expressIDs: Array<number>
+  ): Array<RawLineData> {
+    return JSON.parse(this.wasmModule.GetLinesJson(modelID, expressIDs));
+  }
+
   /** @ignore */
   GetRawLinesData(
     modelID: number,

@@ -1176,6 +1176,209 @@ emscripten::val GetLines(uint32_t modelID, emscripten::val expressIDs)
     return result;
 }
 
+// JSON variant of GetLines: writes the same structure GetArgs builds as JSON text, so it reaches JS
+// in one string instead of one embind call per value. Where GetArgs yields undefined (the logical
+// .U.), the "value" key is omitted, which reads back as undefined; a bare one inside a list is null.
+void AppendJsonString(std::string &out, std::string_view s)
+{
+    static const char *hex = "0123456789abcdef";
+    out.push_back('"');
+    for (unsigned char c : s)
+    {
+        if (c == '"' || c == '\\')
+        {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(c));
+        }
+        else if (c < 0x20)
+        {
+            out += "\\u00";
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0xF]);
+        }
+        else
+            out.push_back(static_cast<char>(c));
+    }
+    out.push_back('"');
+}
+
+// Appends a ReadValue result; returns false for undefined, which writes nothing.
+bool AppendJsonValue(uint32_t modelID, std::string &out, webifc::parsing::IfcTokenType t)
+{
+    auto loader = manager.GetIfcLoader(modelID);
+    switch (t)
+    {
+    case webifc::parsing::IfcTokenType::BINARY:
+        AppendJsonString(out, loader->GetBinaryArgument());
+        return true;
+    case webifc::parsing::IfcTokenType::STRING:
+        AppendJsonString(out, loader->GetDecodedStringArgument());
+        return true;
+    case webifc::parsing::IfcTokenType::ENUM:
+    {
+        std::string_view s = loader->GetStringArgument();
+        if (s == "T")
+            out += "true";
+        else if (s == "F")
+            out += "false";
+        else if (s == "U")
+            return false;
+        else
+            AppendJsonString(out, s);
+        return true;
+    }
+    case webifc::parsing::IfcTokenType::REAL:
+        AppendJsonString(out, loader->GetDoubleArgumentAsString());
+        return true;
+    case webifc::parsing::IfcTokenType::INTEGER:
+        out += std::to_string(static_cast<int64_t>(loader->GetIntArgument()));
+        return true;
+    case webifc::parsing::IfcTokenType::REF:
+        out += std::to_string(loader->GetRefArgument());
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Mirrors GetArgs. Returns false when the result is undefined (a lone .U. as an object value).
+bool AppendJsonArgs(uint32_t modelID, std::string &out, bool inObject = false, bool inList = false)
+{
+    auto loader = manager.GetIfcLoader(modelID);
+    size_t start = out.size();
+    size_t size = 0;
+    bool lastUndefined = false;
+    bool endOfLine = false;
+    out.push_back('[');
+    while (!loader->IsAtEnd() && !endOfLine)
+    {
+        webifc::parsing::IfcTokenType t = loader->GetTokenType();
+        switch (t)
+        {
+        case webifc::parsing::IfcTokenType::LINE_END:
+        case webifc::parsing::IfcTokenType::SET_END:
+            endOfLine = true;
+            break;
+        case webifc::parsing::IfcTokenType::EMPTY:
+            if (size++) out.push_back(',');
+            out += "null";
+            lastUndefined = false;
+            break;
+        case webifc::parsing::IfcTokenType::SET_BEGIN:
+            if (size++) out.push_back(',');
+            AppendJsonArgs(modelID, out, false, true);
+            lastUndefined = false;
+            break;
+        case webifc::parsing::IfcTokenType::LABEL:
+        {
+            if (size++) out.push_back(',');
+            loader->StepBack();
+            auto s = loader->GetStringArgument();
+            auto typeCode = manager.GetSchemaManager().IfcTypeToTypeCode(s);
+            out += "{\"type\":";
+            out += std::to_string(static_cast<uint32_t>(webifc::parsing::IfcTokenType::LABEL));
+            out += ",\"typecode\":";
+            out += std::to_string(typeCode);
+            loader->GetTokenType();
+            size_t valueStart = out.size();
+            out += ",\"value\":";
+            if (!AppendJsonArgs(modelID, out, true))
+                out.resize(valueStart);
+            out.push_back('}');
+            lastUndefined = false;
+            break;
+        }
+        case webifc::parsing::IfcTokenType::BINARY:
+        case webifc::parsing::IfcTokenType::STRING:
+        case webifc::parsing::IfcTokenType::ENUM:
+        case webifc::parsing::IfcTokenType::REAL:
+        case webifc::parsing::IfcTokenType::INTEGER:
+        case webifc::parsing::IfcTokenType::REF:
+        {
+            if (size++) out.push_back(',');
+            loader->StepBack();
+            if (inObject)
+            {
+                size_t valueStart = out.size();
+                lastUndefined = !AppendJsonValue(modelID, out, t);
+                if (lastUndefined)
+                {
+                    out.resize(valueStart);
+                    out += "null";
+                }
+            }
+            else
+            {
+                out += "{\"type\":";
+                out += std::to_string(static_cast<uint32_t>(t));
+                size_t valueStart = out.size();
+                out += ",\"value\":";
+                if (!AppendJsonValue(modelID, out, t))
+                    out.resize(valueStart);
+                out.push_back('}');
+                lastUndefined = false;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    if (size == 0 && !inList)
+    {
+        out.resize(start);
+        out += "null";
+        return true;
+    }
+    if (size == 1 && inObject)
+    {
+        out.erase(start, 1); // the lone value stands in for the list
+        if (lastUndefined)
+        {
+            out.resize(start);
+            return false;
+        }
+        return true;
+    }
+    out.push_back(']');
+    return true;
+}
+
+std::string GetLinesJson(uint32_t modelID, emscripten::val expressIDs)
+{
+    std::string out = "[";
+    uint32_t size = expressIDs["length"].as<uint32_t>();
+    bool modelOpen = manager.IsModelOpen(modelID);
+    auto loader = modelOpen ? manager.GetIfcLoader(modelID) : nullptr;
+
+    for (size_t x = 0; x < size; x++)
+    {
+        if (x) out.push_back(',');
+        uint32_t expressID = expressIDs[x].as<uint32_t>();
+        if (!modelOpen || !loader->IsValidExpressID(expressID))
+        {
+            out += "{}";
+            continue;
+        }
+        uint32_t lineType = loader->GetLineType(expressID);
+        if (lineType == 0)
+        {
+            out += "{}";
+            continue;
+        }
+        loader->MoveToArgumentOffset(expressID, 0);
+        out += "{\"ID\":";
+        out += std::to_string(expressID);
+        out += ",\"type\":";
+        out += std::to_string(lineType);
+        out += ",\"arguments\":";
+        AppendJsonArgs(modelID, out);
+        out.push_back('}');
+    }
+    out.push_back(']');
+    return out;
+}
+
 uint32_t GetLineType(uint32_t modelID, uint32_t expressID)
 {
     return manager.IsModelOpen(modelID) ? manager.GetIfcLoader(modelID)->GetLineType(expressID) : 0;
@@ -1542,6 +1745,7 @@ EMSCRIPTEN_BINDINGS(my_module)
     emscripten::function("StreamAllMeshesWithTypes", &StreamAllMeshesWithTypesVal);
     emscripten::function("GetLine", &GetLine);
     emscripten::function("GetLines", &GetLines);
+    emscripten::function("GetLinesJson", &GetLinesJson);
     emscripten::function("GetLineType", &GetLineType);
     emscripten::function("GetHeaderLine", &GetHeaderLine);
     emscripten::function("WriteLine", &WriteLine);
