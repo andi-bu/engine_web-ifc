@@ -1221,9 +1221,9 @@ export class IfcAPI {
    * @param expressIDs List of express IDs to read
    * @returns lineObjects
    */
-  GetBulkLines(modelID: number, expressIDs: ArrayLike<number>): any[] {
+  GetLinesFast(modelID: number, expressIDs: ArrayLike<number>): any[] {
     const schema = FromRawLineData[this.modelSchemaList[modelID]];
-    return this.GetBulkRawLinesData(modelID, expressIDs).map((rawLineData) => {
+    return this.GetRawLinesDataFast(modelID, expressIDs).map((rawLineData) => {
       try {
         const lineData = schema[rawLineData.type](rawLineData.arguments);
         lineData.expressID = rawLineData.ID;
@@ -1236,7 +1236,7 @@ export class IfcAPI {
   }
 
   /** As GetRawLinesData, decoded from the token array of GetLinesTokens; invalid IDs are left out. */
-  GetBulkRawLinesData(
+  GetRawLinesDataFast(
     modelID: number,
     expressIDs: ArrayLike<number>
   ): Array<RawLineData> {
