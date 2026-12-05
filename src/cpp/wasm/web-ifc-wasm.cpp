@@ -1176,6 +1176,124 @@ emscripten::val GetLines(uint32_t modelID, emscripten::val expressIDs)
     return result;
 }
 
+// Slim bulk transport for GetBulkLines: the tokens GetArgs walks, as one Uint32Array, and every
+// string and real once, in one '\0'-separated UTF-8 table. Per line: expressID, line type, then
+// the arguments. Each token is its IfcTokenType; SET_END closes a list, a label value and a line.
+// LABEL is followed by its typecode and its value tokens; STRING, ENUM, REAL and BINARY by an index
+// into the table; REF by the id; INTEGER by the low and high words of the int64.
+struct SlimLines
+{
+    std::vector<uint32_t> tokens;
+    std::string strings;
+    std::unordered_map<std::string, uint32_t> indices;
+
+    void AddString(std::string_view s)
+    {
+        auto [it, added] = indices.try_emplace(std::string(s), static_cast<uint32_t>(indices.size()));
+        if (added)
+        {
+            strings.append(s);
+            strings.push_back('\0');
+        }
+        tokens.push_back(it->second);
+    }
+};
+
+void AppendSlimArgs(webifc::parsing::IfcLoader *loader, SlimLines &out)
+{
+    using namespace webifc::parsing;
+    while (!loader->IsAtEnd())
+    {
+        IfcTokenType t = loader->GetTokenType();
+        switch (t)
+        {
+        case IfcTokenType::LINE_END:
+        case IfcTokenType::SET_END:
+            out.tokens.push_back(IfcTokenType::SET_END);
+            return;
+        case IfcTokenType::EMPTY:
+            out.tokens.push_back(t);
+            break;
+        case IfcTokenType::SET_BEGIN:
+            out.tokens.push_back(t);
+            AppendSlimArgs(loader, out);
+            break;
+        case IfcTokenType::LABEL:
+            loader->StepBack();
+            out.tokens.push_back(t);
+            out.tokens.push_back(manager.GetSchemaManager().IfcTypeToTypeCode(loader->GetStringArgument()));
+            loader->GetTokenType(); // the label's opening parenthesis
+            AppendSlimArgs(loader, out);
+            break;
+        case IfcTokenType::STRING:
+            loader->StepBack();
+            out.tokens.push_back(t);
+            out.AddString(loader->GetDecodedStringArgument());
+            break;
+        case IfcTokenType::ENUM:
+            loader->StepBack();
+            out.tokens.push_back(t);
+            out.AddString(loader->GetStringArgument());
+            break;
+        case IfcTokenType::REAL:
+            loader->StepBack();
+            out.tokens.push_back(t);
+            out.AddString(loader->GetDoubleArgumentAsString());
+            break;
+        case IfcTokenType::BINARY:
+            loader->StepBack();
+            out.tokens.push_back(t);
+            out.AddString(loader->GetBinaryArgument());
+            break;
+        case IfcTokenType::INTEGER:
+        {
+            loader->StepBack();
+            auto value = static_cast<uint64_t>(loader->GetIntArgument());
+            out.tokens.push_back(t);
+            out.tokens.push_back(static_cast<uint32_t>(value));
+            out.tokens.push_back(static_cast<uint32_t>(value >> 32));
+            break;
+        }
+        case IfcTokenType::REF:
+            loader->StepBack();
+            out.tokens.push_back(t);
+            out.tokens.push_back(loader->GetRefArgument());
+            break;
+        default:
+            break;
+        }
+    }
+    out.tokens.push_back(IfcTokenType::SET_END);
+}
+
+emscripten::val GetLinesTokens(uint32_t modelID, emscripten::val expressIDs)
+{
+    SlimLines out;
+    if (manager.IsModelOpen(modelID))
+    {
+        auto loader = manager.GetIfcLoader(modelID);
+        for (uint32_t expressID : emscripten::convertJSArrayToNumberVector<uint32_t>(expressIDs))
+        {
+            if (!loader->IsValidExpressID(expressID))
+                continue;
+            uint32_t lineType = loader->GetLineType(expressID);
+            if (lineType == 0)
+                continue;
+            loader->MoveToArgumentOffset(expressID, 0);
+            out.tokens.push_back(expressID);
+            out.tokens.push_back(lineType);
+            AppendSlimArgs(loader, out);
+        }
+    }
+    // copied out of the wasm heap: TextDecoder refuses views of the shared memory of the mt build
+    auto result = emscripten::val::object();
+    result.set("tokens", emscripten::val::global("Uint32Array").new_(
+        emscripten::val(emscripten::typed_memory_view(out.tokens.size(), out.tokens.data()))));
+    result.set("strings", emscripten::val::global("Uint8Array").new_(
+        emscripten::val(emscripten::typed_memory_view(out.strings.size(), reinterpret_cast<const uint8_t *>(out.strings.data())))));
+    return result;
+}
+
 uint32_t GetLineType(uint32_t modelID, uint32_t expressID)
 {
     return manager.IsModelOpen(modelID) ? manager.GetIfcLoader(modelID)->GetLineType(expressID) : 0;
@@ -1542,6 +1660,7 @@ EMSCRIPTEN_BINDINGS(my_module)
     emscripten::function("StreamAllMeshesWithTypes", &StreamAllMeshesWithTypesVal);
     emscripten::function("GetLine", &GetLine);
     emscripten::function("GetLines", &GetLines);
+    emscripten::function("GetLinesTokens", &GetLinesTokens);
     emscripten::function("GetLineType", &GetLineType);
     emscripten::function("GetHeaderLine", &GetHeaderLine);
     emscripten::function("WriteLine", &WriteLine);

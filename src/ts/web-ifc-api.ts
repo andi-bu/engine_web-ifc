@@ -1215,6 +1215,83 @@ export class IfcAPI {
     });
   }
 
+  /**
+   * As GetLines without flatten or inverse, transferred as one token array and one string table.
+   * @param modelID Model handle retrieved by OpenModel
+   * @param expressIDs List of express IDs to read
+   * @returns lineObjects
+   */
+  GetBulkLines(modelID: number, expressIDs: ArrayLike<number>): any[] {
+    const schema = FromRawLineData[this.modelSchemaList[modelID]];
+    return this.GetBulkRawLinesData(modelID, expressIDs).map((rawLineData) => {
+      try {
+        const lineData = schema[rawLineData.type](rawLineData.arguments);
+        lineData.expressID = rawLineData.ID;
+        return lineData;
+      } catch (e) {
+        Log.error("Invalid IFC Line:" + rawLineData.ID);
+        throw e;
+      }
+    });
+  }
+
+  /** As GetRawLinesData, decoded from the token array of GetLinesTokens; invalid IDs are left out. */
+  GetBulkRawLinesData(
+    modelID: number,
+    expressIDs: ArrayLike<number>
+  ): Array<RawLineData> {
+    const { tokens, strings } = this.wasmModule.GetLinesTokens(modelID, expressIDs);
+    const table = new TextDecoder().decode(strings).split("\0");
+    let pos = 0;
+
+    // mirrors GetArgs in web-ifc-wasm.cpp
+    const readArgs = (inObject: boolean, inList: boolean): any => {
+      const args: any[] = [];
+      for (let t = tokens[pos++]; t !== SET_END; t = tokens[pos++]) {
+        let value: any;
+        switch (t) {
+          case EMPTY:
+            args.push(null);
+            continue;
+          case SET_BEGIN:
+            args.push(readArgs(false, true));
+            continue;
+          case LABEL: {
+            const typecode = tokens[pos++];
+            args.push({ type: LABEL, typecode, value: readArgs(true, false) });
+            continue;
+          }
+          case ENUM: {
+            const s = table[tokens[pos++]];
+            value = s === "T" ? true : s === "F" ? false : s === "U" ? undefined : s;
+            break;
+          }
+          case INTEGER:
+            value = (tokens[pos] + (tokens[pos + 1] | 0) * 4294967296);
+            pos += 2;
+            break;
+          case REF:
+            value = tokens[pos++];
+            break;
+          default: // STRING, REAL, BINARY
+            value = table[tokens[pos++]];
+        }
+        args.push(inObject ? value : { type: t, value });
+      }
+      if (args.length === 0 && !inList) return null;
+      if (args.length === 1 && inObject) return args[0];
+      return args;
+    };
+
+    const lines: Array<RawLineData> = [];
+    while (pos < tokens.length) {
+      const ID = tokens[pos++];
+      const type = tokens[pos++];
+      lines.push({ ID, type, arguments: readArgs(false, false) });
+    }
+    return lines;
+  }
+
   /** @ignore */
   GetRawLinesData(
     modelID: number,
