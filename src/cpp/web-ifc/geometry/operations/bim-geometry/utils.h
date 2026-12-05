@@ -162,7 +162,7 @@ namespace bimGeometry
 		for (int r = 0; r < numRots - 1; r++)
 		{
 			int r1 = r + 1;
-			if (r1 >= newPoints.size())
+			if (static_cast<size_t>(r1) >= newPoints.size())
 			{
 				break;
 			}
@@ -319,6 +319,9 @@ namespace bimGeometry
 	inline Curve GetEllipseCurve(float radiusX, float radiusY, int numSegments, glm::dmat3 placement = glm::dmat3(1), double startRad = 0, double endRad = CONST_PI * 2, bool swap = true, bool normalToCenterEnding = false)
 	{
 		Curve c;
+        const bool fullCircle = std::abs(std::abs(endRad - startRad) - 2 * static_cast<double>(CONST_PI)) < 1e-12;
+        // Full circles include a duplicated closing endpoint.
+        numSegments = std::max(fullCircle ? 4 : 3, numSegments);
 		if (normalToCenterEnding)
 		{
 			double sweep_angle = (endRad - startRad);
@@ -363,9 +366,9 @@ namespace bimGeometry
 			c.points[c.points.size() - 1] = (c.points[c.points.size() - 1] + c.points[c.points.size() - 2]) * 0.5;
 
 			// check for a closed curve
-			if (endRad == CONST_PI * 2 && startRad == 0)
+			if (fullCircle)
 			{
-				c.points.push_back(c.points[0]);
+				c.points.back() = c.points.front();
 
 				if (MatrixFlipsTriangles(placement))
 				{
@@ -398,9 +401,9 @@ namespace bimGeometry
 			}
 
 			// check for a closed curve
-			if (endRad == CONST_PI * 2 && startRad == 0)
+			if (fullCircle)
 			{
-				c.points.push_back(c.points[0]);
+				c.points.back() = c.points.front();
 
 				if (MatrixFlipsTriangles(placement))
 				{
@@ -411,7 +414,7 @@ namespace bimGeometry
 		return c;
 	}
 
-	inline std::vector<glm::dvec2> SolveParabola(uint16_t segments, glm::dvec2 startPoint, double HorizontalLength, double StartHeight, double StartGradient, double EndGradient)
+	inline std::vector<glm::dvec2> SolveParabola(uint16_t segments, [[maybe_unused]] glm::dvec2 startPoint, double HorizontalLength, double StartHeight, double StartGradient, double EndGradient)
 	{
 		std::vector<glm::dvec2> points;
 
@@ -442,8 +445,6 @@ namespace bimGeometry
 		double Api = A * sqrt(CONST_PI);
 		double uMax = SegmentLength / Api;
 
-		double s = A * uMax * sqrt(CONST_PI);
-		double radFin = (A * A * A) / (A * s);
 
 		double vSin = 0;
 		double vCos = 0;
@@ -645,7 +646,19 @@ namespace bimGeometry
 			int polygonCount = profile.size(); // Main profile + holes
 			std::vector<std::vector<Point>> polygon(polygonCount);
 
-			glm::dvec3 normal = dir;
+			glm::dvec3 capNormal(0);
+			for (size_t i = 0, n = profile[0].size(); i < n; i++)
+			{
+				capNormal += glm::cross(profile[0][i], profile[0][(i + 1) % n]);
+			}
+			double capNormalLength = glm::length(capNormal);
+			capNormal = capNormalLength > 0 ? capNormal / capNormalLength : glm::normalize(dir);
+			if (glm::dot(capNormal, dir) < 0)
+			{
+				capNormal = -capNormal;
+			}
+
+			glm::dvec3 normal = capNormal;
 
 			for (size_t i = 0; i < profile[0].size(); i++)
 			{
@@ -684,7 +697,6 @@ namespace bimGeometry
 			std::vector<uint32_t> indices = mapbox::earcut<uint32_t>(polygon2D);
 
 			uint32_t offset = 0;
-			bool winding = true;
 			bool flipWinding = false;
 
 			if (indices.size() >= 3)
@@ -707,7 +719,15 @@ namespace bimGeometry
 
 			offset += geom.numPoints;
 
-			normal = -dir;
+			normal = -capNormal;
+			if (cuttingPlaneNormal != glm::dvec3(0))
+			{
+				normal = glm::normalize(cuttingPlaneNormal);
+				if (glm::dot(normal, dir) > 0)
+				{
+					normal = -normal;
+				}
+			}
 
 			for (size_t i = 0; i < profile[0].size(); i++)
 			{
@@ -793,10 +813,45 @@ namespace bimGeometry
 		}
 	}
 
+	// Initial profile frame of a sweep from the tangent of its first directrix segment and the initial normal.
+	// With a usable normal, Axis1 is the normal projected onto the section plane and Axis2 = tangent x Axis1.
+	// Without one, an arbitrary orthogonal frame is derived from the tangent (the basis vectors guarantee a non-degenerate cross product).
+	inline void InitialSectionFrame(const glm::dvec3 &tangent, const glm::dvec3 &initialNormal, glm::dvec3 &left, glm::dvec3 &right)
+	{
+		const glm::dvec3 axis1 = initialNormal - tangent * glm::dot(initialNormal, tangent);
+		if (glm::length(axis1) > EPS_MINISCULE)
+		{
+			right = -glm::normalize(axis1);
+		}
+		else
+		{
+			const glm::dvec3 candidates[] = {
+				glm::dvec3(tangent.y, tangent.x, tangent.z),
+				glm::dvec3(tangent.x, tangent.z, tangent.y),
+				glm::dvec3(tangent.z, tangent.y, tangent.x),
+				glm::dvec3(1, 0, 0),
+				glm::dvec3(0, 1, 0),
+				glm::dvec3(0, 0, 1)};
+			glm::dvec3 seed(0);
+			for (const auto &candidate : candidates)
+			{
+				seed = glm::cross(tangent, candidate);
+				if (seed != glm::dvec3(0))
+				{
+					break;
+				}
+			}
+			right = glm::normalize(glm::cross(tangent, seed));
+		}
+		left = glm::normalize(glm::cross(tangent, right));
+	}
+
 	//! This implementation generates much more vertices than needed, and does not have smoothed normals
-	// TODO: Review rotate90 value, as it should be inferred from IFC but the source data had not been identified yet
-	// An arbitrary value has been added in IFCSURFACECURVESWEPTAREASOLID but this is a bad solution
-	inline Geometry SweepFunction(const double scaling, const bool closed, const std::vector<glm::dvec3> &profilePoints, const std::vector<glm::dvec3> &directrix, const glm::dvec3 &initialDirectrixNormal = glm::dvec3(0), const bool rotate90 = false, const bool optimize = true)
+	// rotate90 selects the profile mapping of the initial frame (see InitialSectionFrame): true maps profile x to Axis1
+	// (the initial normal) and y to Axis2. IFCSURFACECURVESWEPTAREASOLID passes true with the reference surface normal.
+	// Other callers choose the value themselves; it is not inferred from IFC.
+	//! profile[0] is the outer contour, profile[1..] are holes (e.g. from IfcCircleHollowProfileDef)
+	inline Geometry SweepFunction(const double scaling, const bool closed, const std::vector<std::vector<glm::dvec3>> &profile, const std::vector<glm::dvec3> &directrix, const glm::dvec3 &initialDirectrixNormal = glm::dvec3(0), const bool rotate90 = false, const bool optimize = true)
 	{
 		Geometry geom;
 
@@ -807,7 +862,7 @@ namespace bimGeometry
 		{
 			if (i < directrix.size() - 1)
 			{
-				if (glm::distance(directrix[i], directrix[i + 1]) > EPS_BIG2 * scaling || !optimize)
+				if (glm::distance(directrix[i], directrix[i + 1]) > EPS_BIG2 / scaling || !optimize)
 				{
 					dpts.push_back(directrix[i]);
 				}
@@ -818,6 +873,7 @@ namespace bimGeometry
 			}
 		}
 
+		if (dpts.size() < 2) return geom;
 		if (closed)
 		{
 			glm::vec<3, glm::f64> dirStart = dpts[dpts.size() - 2] - dpts[dpts.size() - 1];
@@ -838,14 +894,20 @@ namespace bimGeometry
 			return geom;
 		}
 
-		// compute curve for each part of the directrix
-		std::vector<Curve> curves;
-		std::vector<glm::dmat4> transforms;
+		// cap normals for open sweeps (dpts is unmodified when not closed)
+		glm::dvec3 startNormal(0);
+		glm::dvec3 endNormal(0);
+		if (!closed)
+		{
+			startNormal = -glm::normalize(dpts[1] - dpts[0]);
+			endNormal = glm::normalize(dpts[dpts.size() - 1] - dpts[dpts.size() - 2]);
+		}
+
+		// compute the swept curve of each profile ring for each part of the directrix
+		std::vector<std::vector<Curve>> curves; // curves[i][r]: ring r at directrix point i
 
 		for (size_t i = 0; i < dpts.size(); i++)
 		{
-			Curve segmentForCurve;
-
 			glm::dvec3 planeNormal;
 			glm::dvec3 directrixSegmentNormal;
 			glm::dvec3 planeOrigin;
@@ -864,100 +926,62 @@ namespace bimGeometry
 			}
 			else // middle
 			{
-				// possibly the directrix is bad
-				glm::dvec3 n1 = glm::normalize(dpts[i] - dpts[i - 1]);
-				glm::dvec3 n2 = glm::normalize(dpts[i + 1] - dpts[i]);
-				glm::dvec3 p = glm::normalize(glm::cross(n1, n2));
-
-				// double prod = glm::dot(n1, n2);
-
-				if (std::isnan(p.x))
-				{
-					// TODO: sometimes outliers cause the perp to become NaN!
-					// this is bad news, as it nans the points added to the final mesh
-					// also, it's hard to bail out now :/
-					// see curve.add() for more info on how this is currently "solved"
-				}
-
-				glm::dvec3 u1 = glm::normalize(glm::cross(n1, p));
-				glm::dvec3 u2 = glm::normalize(glm::cross(n2, p));
-
-				// TODO: When n1 and n2 have similar direction but opposite side...
-				// ... projection tend to infinity. -> glm::dot(n1, n2)
-				// I implemented a bad solution to prevent projection to infinity
-				if (glm::dot(n1, n2) < -0.9)
-				{
-					n2 = -n2;
-					u2 = -u2;
-				}
-
-				glm::dvec3 au = glm::normalize(u1 + u2);
-				planeNormal = glm::normalize(glm::cross(au, p));
-				directrixSegmentNormal = n1; // n1 or n2 doesn't matter
+				const glm::dvec3 n1 = glm::normalize(dpts[i] - dpts[i - 1]);
+				const glm::dvec3 n2 = glm::normalize(dpts[i + 1] - dpts[i]);
+				// A reversal has no finite miter plane. Collinear forward segments do.
+				if (glm::dot(n1, n2) < -COPLANAR_MIN_COS) return geom;
+				planeNormal = glm::normalize(n1 + n2);
+				directrixSegmentNormal = n1;
 
 				planeOrigin = dpts[i];
 			}
+
+			std::vector<Curve> curvesAtPoint(profile.size());
 
 			if (curves.empty())
 			{
 				// construct initial curve
 				glm::dvec3 left;
 				glm::dvec3 right;
-				if (initialDirectrixNormal == glm::dvec3(0))
-				{
-					left = glm::cross(directrixSegmentNormal, glm::dvec3(directrixSegmentNormal.y, directrixSegmentNormal.x, directrixSegmentNormal.z));
-					if (left == glm::dvec3(0, 0, 0))
-					{
-						left = glm::cross(directrixSegmentNormal, glm::dvec3(directrixSegmentNormal.x, directrixSegmentNormal.z, directrixSegmentNormal.y));
-					}
-					if (left == glm::dvec3(0, 0, 0))
-					{
-						left = glm::cross(directrixSegmentNormal, glm::dvec3(directrixSegmentNormal.z, directrixSegmentNormal.y, directrixSegmentNormal.x));
-					}
-					right = glm::normalize(glm::cross(directrixSegmentNormal, left));
-					left = glm::normalize(glm::cross(directrixSegmentNormal, right));
-				}
-				else
-				{
-					left = glm::cross(directrixSegmentNormal, initialDirectrixNormal);
-					glm::dvec3 side = glm::normalize(initialDirectrixNormal);
-					right = glm::normalize(glm::cross(directrixSegmentNormal, left));
-					left = glm::normalize(glm::cross(directrixSegmentNormal, right));
-					right *= side;
-				}
+				InitialSectionFrame(directrixSegmentNormal, initialDirectrixNormal, left, right);
 
-				// project profile onto planeNormal, place on planeOrigin
-				// TODO: look at holes
-				auto &ppts = profilePoints;
-				for (auto &pt2D : ppts)
+				// project the profile rings onto planeNormal, place on planeOrigin
+				for (size_t r = 0; r < profile.size(); r++)
 				{
-					glm::dvec3 pt = -pt2D.x * left + -pt2D.y * right + planeOrigin;
-					if (rotate90)
+					auto &ppts = profile[r];
+					for (auto &pt2D : ppts)
 					{
-						pt = -pt2D.x * right - pt2D.y * left + planeOrigin;
-					}
-					glm::dvec3 proj = bimGeometry::projectOntoPlane(planeOrigin, planeNormal, pt, directrixSegmentNormal);
+						glm::dvec3 pt = -pt2D.x * left + -pt2D.y * right + planeOrigin;
+						if (rotate90)
+						{
+							pt = -pt2D.x * right - pt2D.y * left + planeOrigin;
+						}
+						glm::dvec3 proj = bimGeometry::projectOntoPlane(planeOrigin, planeNormal, pt, directrixSegmentNormal);
 
-					segmentForCurve.Add(proj);
+						curvesAtPoint[r].Add(proj);
+					}
 				}
 			}
 			else
 			{
-				// project previous curve onto the normal
-				const Curve &prevCurve = curves.back();
+				// project previous curves onto the normal
+				const std::vector<Curve> &prevCurves = curves.back();
 
-				auto &ppts = prevCurve.points;
-				for (auto &pt : ppts)
+				for (size_t r = 0; r < prevCurves.size(); r++)
 				{
-					glm::dvec3 proj = bimGeometry::projectOntoPlane(planeOrigin, planeNormal, pt, directrixSegmentNormal);
+					auto &ppts = prevCurves[r].points;
+					for (auto &pt : ppts)
+					{
+						glm::dvec3 proj = bimGeometry::projectOntoPlane(planeOrigin, planeNormal, pt, directrixSegmentNormal);
 
-					segmentForCurve.Add(proj);
+						curvesAtPoint[r].Add(proj);
+					}
 				}
 			}
 
 			if (!closed || (i != 0 && i != dpts.size() - 1))
 			{
-				curves.push_back(segmentForCurve);
+				curves.push_back(curvesAtPoint);
 			}
 		}
 
@@ -970,32 +994,90 @@ namespace bimGeometry
 		// connect the curves
 		for (size_t i = 1; i < dpts.size(); i++)
 		{
-			glm::dvec3 p1 = dpts[i - 1];
-			glm::dvec3 p2 = dpts[i];
 
-			const auto &c1 = curves[i - 1].points;
-			const auto &c2 = curves[i].points;
+			const auto &c1 = curves[i - 1];
+			const auto &c2 = curves[i];
 
-			uint32_t capSize = c1.size();
-			for (size_t j = 1; j < capSize; j++)
+			for (size_t r = 0; r < c1.size(); r++)
 			{
-				glm::dvec3 bl = c1[j - 1];
-				glm::dvec3 br = c1[j - 0];
+				const auto &ring1 = c1[r].points;
+				const auto &ring2 = c2[r].points;
 
-				glm::dvec3 tl = c2[j - 1];
-				glm::dvec3 tr = c2[j - 0];
+				uint32_t capSize = ring1.size();
+				for (size_t j = 1; j < capSize; j++)
+				{
+					glm::dvec3 bl = ring1[j - 1];
+					glm::dvec3 br = ring1[j - 0];
 
-				geom.AddFace(tl, br, bl);
-				geom.AddFace(tl, tr, br);
+					glm::dvec3 tl = ring2[j - 1];
+					glm::dvec3 tr = ring2[j - 0];
+
+					geom.AddFace(tl, br, bl);
+					geom.AddFace(tl, tr, br);
+				}
 			}
+		}
+
+		// add caps to open sweeps
+		if (!closed)
+		{
+			// triangulate a cap (outer ring + holes) with earcut
+			auto AddCap = [&](const std::vector<Curve> &rings, const glm::dvec3 &normal)
+			{
+				uint32_t offset = geom.numPoints;
+				std::vector<std::vector<Point>> polygon(rings.size());
+
+				for (size_t r = 0; r < rings.size(); r++)
+				{
+					const auto &ring = rings[r].points;
+					for (const auto &pt : ring)
+					{
+						geom.AddPoint(pt, normal);
+						polygon[r].push_back(Point{pt.x, pt.y, pt.z});
+					}
+				}
+
+				Projection proj = bestProjection(polygon[0]);
+				auto polygon2D = projectTo2D(polygon, proj);
+				std::vector<uint32_t> indices = mapbox::earcut<uint32_t>(polygon2D);
+
+				bool flipWinding = false;
+				if (indices.size() >= 3)
+				{
+					glm::dvec3 a = geom.GetPoint(offset + indices[0]);
+					glm::dvec3 b = geom.GetPoint(offset + indices[1]);
+					glm::dvec3 c = geom.GetPoint(offset + indices[2]);
+					glm::dvec3 triNormal = glm::cross(b - a, c - a);
+					if (glm::dot(triNormal, normal) < 0)
+					{
+						flipWinding = true;
+					}
+				}
+
+				for (size_t i = 0; i < indices.size(); i += 3)
+				{
+					if (flipWinding)
+					{
+						geom.AddFace(offset + indices[i + 0], offset + indices[i + 2], offset + indices[i + 1], -1);
+					}
+					else
+					{
+						geom.AddFace(offset + indices[i + 0], offset + indices[i + 1], offset + indices[i + 2], -1);
+					}
+				}
+			};
+
+			AddCap(curves[0], startNormal);
+			AddCap(curves[curves.size() - 1], endNormal);
 		}
 
 		return geom;
 	}
 
-	inline Geometry SweepCircular(const double scaling, const bool closed, const std::vector<glm::dvec3> &profile, const double radius, const std::vector<glm::dvec3> &directrix, const glm::dvec3 &initialDirectrixNormal = glm::dvec3(0), const bool rotate90 = false)
+	inline Geometry SweepCircular(const double scaling, const bool closed, const std::vector<glm::dvec3> &profile, const double radius, const std::vector<glm::dvec3> &directrix, const glm::dvec3 &initialDirectrixNormal = glm::dvec3(0), const bool rotate90 = false, const double innerRadius = 0)
 	{
 		Geometry geom;
+		if (radius <= 0 || innerRadius < 0 || innerRadius >= radius) return geom;
 
 		std::vector<glm::vec<3, glm::f64>> dpts;
 
@@ -1004,7 +1086,7 @@ namespace bimGeometry
 		{
 			if (i < directrix.size() - 1)
 			{
-				if (glm::distance(directrix[i], directrix[i + 1]) > EPS_BIG2 * scaling)
+				if (glm::distance(directrix[i], directrix[i + 1]) > EPS_BIG2 / scaling)
 				{
 					dpts.push_back(directrix[i]);
 				}
@@ -1015,6 +1097,7 @@ namespace bimGeometry
 			}
 		}
 
+		if (dpts.size() < 2) return geom;
 		if (closed)
 		{
 			glm::vec<3, glm::f64> dirStart = dpts[dpts.size() - 2] - dpts[dpts.size() - 1];
@@ -1064,37 +1147,13 @@ namespace bimGeometry
 			}
 			else // middle
 			{
-				// possibly the directrix is bad
-				glm::dvec3 n1 = glm::normalize(dpts[i] - dpts[i - 1]);
-				glm::dvec3 n2 = glm::normalize(dpts[i + 1] - dpts[i]);
-				glm::dvec3 p = glm::normalize(glm::cross(n1, n2));
-				directrix2 = -n1;
-
-				// double prod = glm::dot(n1, n2);
-
-				if (std::isnan(p.x))
-				{
-					// TODO: sometimes outliers cause the perp to become NaN!
-					// this is bad news, as it nans the points added to the final mesh
-					// also, it's hard to bail out now :/
-					// see curve.add() for more info on how this is currently "solved"
-				}
-
-				glm::dvec3 u1 = glm::normalize(glm::cross(n1, p));
-				glm::dvec3 u2 = glm::normalize(glm::cross(n2, p));
-
-				// TODO: When n1 and n2 have similar direction but opposite side...
-				// ... projection tend to infinity. -> glm::dot(n1, n2)
-				// I implemented a bad solution to prevent projection to infinity
-				if (glm::dot(n1, n2) < -0.9)
-				{
-					n2 = -n2;
-					u2 = -u2;
-				}
-
-				glm::dvec3 au = glm::normalize(u1 + u2);
-				planeNormal = glm::normalize(glm::cross(au, p));
-				directrixSegmentNormal = n1; // n1 or n2 doesn't matter
+                const glm::dvec3 n1 = glm::normalize(dpts[i] - dpts[i - 1]);
+                const glm::dvec3 n2 = glm::normalize(dpts[i + 1] - dpts[i]);
+                // A reversal has no finite miter plane. Collinear forward segments do.
+                if (glm::dot(n1, n2) < -COPLANAR_MIN_COS) return geom;
+                planeNormal = glm::normalize(n1 + n2);
+                directrixSegmentNormal = n1;
+                directrix2 = n1;
 
 				planeOrigin = dpts[i];
 			}
@@ -1129,32 +1188,7 @@ namespace bimGeometry
 				// construct initial curve
 				glm::dvec3 left;
 				glm::dvec3 right;
-				if (initialDirectrixNormal == glm::dvec3(0))
-				{
-					left = glm::cross(directrixSegmentNormal, glm::dvec3(directrixSegmentNormal.y, directrixSegmentNormal.x, directrixSegmentNormal.z));
-					if (left == glm::dvec3(0, 0, 0))
-					{
-						left = glm::cross(directrixSegmentNormal, glm::dvec3(directrixSegmentNormal.x, directrixSegmentNormal.z, directrixSegmentNormal.y));
-					}
-					if (left == glm::dvec3(0, 0, 0))
-					{
-						left = glm::cross(directrixSegmentNormal, glm::dvec3(directrixSegmentNormal.z, directrixSegmentNormal.y, directrixSegmentNormal.x));
-					}
-					right = glm::normalize(glm::cross(directrixSegmentNormal, left));
-					left = glm::normalize(glm::cross(directrixSegmentNormal, right));
-				}
-				else
-				{
-					left = glm::cross(directrixSegmentNormal, initialDirectrixNormal);
-					glm::dvec3 side = glm::normalize(initialDirectrixNormal);
-					right = glm::normalize(glm::cross(directrixSegmentNormal, left));
-					left = glm::normalize(glm::cross(directrixSegmentNormal, right));
-					right *= side;
-				}
-
-				if (left == glm::dvec3(0, 0, 0))
-				{
-				}
+				InitialSectionFrame(directrixSegmentNormal, initialDirectrixNormal, left, right);
 
 				// project profile onto planeNormal, place on planeOrigin
 				// TODO: look at holes
@@ -1197,206 +1231,175 @@ namespace bimGeometry
 			dpts.erase(dpts.begin());
 		}
 
-		std::vector<std::vector<uint32_t>> curvePointIndices;
-		curvePointIndices.reserve(curves.size());
-		for (size_t i = 0; i < curves.size(); ++i)
-		{
-			auto& pts = curves[i];
-			std::vector<uint32_t>& indices = curvePointIndices.emplace_back();
-			indices.reserve(pts.size());
-			const glm::dvec3 center = dpts[i];
+        // Close each circular contour explicitly; the curve sampler need not repeat
+        // its first point. Build inward-facing inner walls and annular end faces.
+        if (curves.size() < 2) return geom;
+        for (auto& ring : curves)
+            if (ring.size() > 1 && glm::distance(ring.front(), ring.back()) < EPS_SMALL)
+                ring.pop_back();
+        const size_t count = curves.front().size();
+        if (count < 3) return geom;
+        for (const auto& ring : curves) if (ring.size() != count) return geom;
+        if (closed && glm::distance(dpts.front(), dpts.back()) < EPS_SMALL)
+            curves.back() = curves.front();
+        auto inner = [&](size_t i, size_t j) {
+            return dpts[i] + (curves[i][j] - dpts[i]) * (innerRadius / radius);
+        };
+        auto face = [&](glm::dvec3 a, glm::dvec3 b, glm::dvec3 c, glm::dvec3 outward) {
+            if (glm::dot(glm::cross(b - a, c - a), outward) < 0) std::swap(b, c);
+            geom.AddFace(a, b, c);
+        };
+        for (size_t i = 1; i < curves.size(); ++i)
+        {
+            for (size_t j = 0; j < count; ++j)
+            {
+                const size_t k = (j + 1) % count;
+                const glm::dvec3 radial = (curves[i - 1][j] + curves[i - 1][k]) * 0.5 - dpts[i - 1];
+                face(curves[i - 1][j], curves[i - 1][k], curves[i][k], radial);
+                face(curves[i - 1][j], curves[i][k], curves[i][j], radial);
+                if (innerRadius > 0)
+                {
+                    face(inner(i - 1, j), inner(i - 1, k), inner(i, k), -radial);
+                    face(inner(i - 1, j), inner(i, k), inner(i, j), -radial);
+                }
+            }
+        }
+        if (!closed)
+        {
+            for (size_t i : {size_t(0), curves.size() - 1})
+            {
+                const glm::dvec3 normal = i == 0 ? dpts[0] - dpts[1] : dpts[i] - dpts[i - 1];
+                for (size_t j = 0; j < count; ++j)
+                {
+                    const size_t k = (j + 1) % count;
+                    if (innerRadius > 0)
+                    {
+                        face(curves[i][j], curves[i][k], inner(i, k), normal);
+                        face(curves[i][j], inner(i, k), inner(i, j), normal);
+                    }
+                    else face(dpts[i], curves[i][j], curves[i][k], normal);
+                }
+            }
+        }
+        return geom;
+    }
 
-			for (glm::dvec3& p : pts)
-			{
-				// Radially outward normals
-				glm::dvec3 n = p - center;
-				const double len2 = glm::dot(n, n);
-				n = (len2 > 0.0) ? n / std::sqrt(len2) : glm::dvec3(0.0, 0.0, 1.0);
-				geom.AddPoint(p, n);
-				indices.push_back(geom.numPoints - 1);
-			}
-		}
- 		// connect consecutive circles with faces
-		for (size_t i = 1; i < dpts.size(); i++)
-		{
-			const auto& idx1 = curvePointIndices[i - 1];
-			const auto& idx2 = curvePointIndices[i];
+    // Each section contains an outer ring followed by its void boundaries.
+    inline Geometry SectionedSurfaceRings(std::vector<std::vector<std::vector<glm::dvec3>>> sections, bool buildCaps, double eps = 0.0)
+    {
+        Geometry geom;
+        if (sections.size() < 2 || sections.front().empty()) return geom;
+        const double tolerance = std::max(eps, 1e-12);
+        const size_t ringCount = sections.front().size();
+        std::vector<bool> closed(ringCount);
+        for (size_t r = 0; r < ringCount; ++r)
+        {
+            const auto& ring = sections.front()[r];
+            if (ring.size() < 2) return geom;
+            closed[r] = buildCaps || glm::distance(ring.front(), ring.back()) < tolerance;
+        }
+        for (auto& section : sections)
+        {
+            if (section.size() != ringCount) return geom;
+            for (auto& ring : section)
+            {
+                if (ring.size() > 2 && glm::distance(ring.front(), ring.back()) < tolerance) ring.pop_back();
+                if (ring.size() < (buildCaps ? 3 : 2)) return geom;
+            }
+        }
+        for (const auto& section : sections)
+            for (size_t r = 0; r < ringCount; ++r)
+                if (section[r].size() != sections.front()[r].size()) return geom;
+        auto normal = [](const std::vector<glm::dvec3>& ring) {
+            glm::dvec3 n(0);
+            for (size_t j = 0; j < ring.size(); ++j)
+                n += glm::cross(ring[j] - ring.front(), ring[(j + 1) % ring.size()] - ring.front());
+            return n;
+        };
+        glm::dvec3 advance(0);
+        for (size_t j = 0; j < sections[0][0].size(); ++j) advance += sections[1][0][j] - sections[0][0][j];
+        if (buildCaps)
+        {
+            // Inner walls have the opposite orientation to the outer shell.
+            for (auto& section : sections)
+                for (size_t r = 0; r < ringCount; ++r)
+                    if (glm::dot(normal(section[r]), advance) * (r == 0 ? 1.0 : -1.0) < 0)
+                        std::reverse(section[r].begin(), section[r].end());
+        }
+        for (size_t i = 1; i < sections.size(); ++i)
+            for (size_t r = 0; r < ringCount; ++r)
+            {
+                const auto& a = sections[i - 1][r];
+                const auto& b = sections[i][r];
+                const size_t edges = closed[r] ? a.size() : a.size() - 1;
+                for (size_t j = 0; j < edges; ++j)
+                {
+                    const size_t k = (j + 1) % a.size();
+                    geom.AddFace(a[j], a[k], b[k]);
+                    geom.AddFace(a[j], b[k], b[j]);
+                }
+            }
+        if (buildCaps)
+            for (size_t cap : {size_t(0), sections.size() - 1})
+            {
+                std::vector<std::vector<Point>> polygon;
+                std::vector<glm::dvec3> vertices;
+                for (const auto& ring : sections[cap])
+                {
+                    polygon.emplace_back();
+                    for (const auto& p : ring)
+                    {
+                        polygon.back().push_back({p.x, p.y, p.z});
+                        vertices.push_back(p);
+                    }
+                }
+                const auto projected = projectTo2D(polygon, bestProjection(polygon.front()));
+                const auto indices = mapbox::earcut<uint32_t>(projected);
+                std::vector<std::array<uint32_t, 3>> capFaces;
+                for (size_t j = 0; j + 2 < indices.size(); j += 3)
+                    capFaces.push_back({indices[j], indices[j + 1], indices[j + 2]});
+                // Earcut can omit collinear vertices along a hole bridge. Split those
+                // edges so cap boundaries still match the independently built walls.
+                for (size_t i = 0; i < capFaces.size(); ++i)
+                {
+                    bool split = true;
+                    while (split)
+                    {
+                        split = false;
+                        for (uint32_t v = 0; v < vertices.size() && !split; ++v)
+                            for (size_t e = 0; e < 3 && !split; ++e)
+                            {
+                                const auto triangle = capFaces[i];
+                                if (v == triangle[0] || v == triangle[1] || v == triangle[2]) continue;
+                                const auto a = triangle[e], b = triangle[(e + 1) % 3], c = triangle[(e + 2) % 3];
+                                const auto edge = vertices[b] - vertices[a], offset = vertices[v] - vertices[a];
+                                const double length2 = glm::dot(edge, edge);
+                                if (length2 == 0) continue;
+                                const double t = glm::dot(offset, edge) / length2;
+                                if (t <= 1e-12 || t >= 1 - 1e-12 || glm::length(offset - t * edge) > 1e-12) continue;
+                                capFaces[i] = {a, v, c};
+                                capFaces.push_back({v, b, c});
+                                split = true;
+                            }
+                    }
+                }
+                const glm::dvec3 outward = normal(sections[cap][0]) * (cap == 0 ? -1.0 : 1.0);
+                for (const auto& triangle : capFaces)
+                {
+                    auto a = vertices[triangle[0]], b = vertices[triangle[1]], c = vertices[triangle[2]];
+                    if (glm::dot(glm::cross(b - a, c - a), outward) < 0) std::swap(b, c);
+                    geom.AddFace(a, b, c);
+                }
+            }
+        return geom;
+    }
 
-			const uint32_t capSize = static_cast<uint32_t>(idx1.size());
-			for (size_t j = 1; j < capSize; j++)
-			{
-				const uint32_t bl = idx1[j - 1];
-				const uint32_t br = idx1[j - 0];
-				const uint32_t tl = idx2[j - 1];
-				const uint32_t tr = idx2[j - 0];
-
-				geom.AddFace(tl, br, bl);
-				geom.AddFace(tl, tr, br);
-			}
-		}
-
-		return geom;
-	}
-
-	inline Geometry SectionedSurface(std::vector<std::vector<glm::dvec3>> profiles, bool buildCaps, double eps=0.0)
-	{
-		Geometry geom;
-
-		// Check for insufficient profiles
-		if (profiles.size() < 2)
-		{
-			//spdlog::warn("SectionedSurface: Fewer than 2 profiles provided ({}), returning empty geometry.", profiles.size());
-			return geom;
-		}
-
-		// Iterate over each pair of consecutive profiles
-		for (size_t i = 0; i < profiles.size() - 1; i++)
-		{
-			std::vector<glm::dvec3>& profile1 = profiles[i];
-			std::vector<glm::dvec3>& profile2 = profiles[i + 1];
-
-			// Check that profiles have the same number of points and are non-empty
-			if (profile1.empty() || profile2.empty())
-			{
-				//spdlog::warn("SectionedSurface: Empty profile at index {}, skipping.", i);
-				continue;
-			}
-			if (profile1.size() != profile2.size())
-			{
-				//spdlog::warn("SectionedSurface: Profile {} has {} points, but profile {} has {} points, skipping.", i, profile1.size(), i + 1, profile2.size());
-				continue;
-			}
-
-			std::vector<uint32_t> indices;
-
-			// Add points and compute normals
-			for (size_t j = 0; j < profile1.size(); j++)
-			{
-				glm::dvec3& p1 = profile1[j];
-				glm::dvec3& p2 = profile2[j]; // Direct correspondence, assuming equal sizes
-
-				// Compute normal
-				glm::dvec3 normal(0.0, 0.0, 1.0); // Default normal
-				glm::dvec3 edge = p2 - p1;
-				if (glm::length(edge) > eps)
-				{
-					glm::dvec3 crossVec = glm::cross(edge, glm::dvec3(0.0, 0.0, 1.0));
-					if (glm::length(crossVec) > eps)
-					{
-						normal = glm::normalize(glm::cross(edge, crossVec));
-					}
-					else
-					{
-						//spdlog::warn("SectionedSurface: Degenerate normal at profile {}, point {}, using default normal.", i, j);
-					}
-				}
-
-				// Add points to geometry with computed normal
-				geom.AddPoint(p1, normal);
-				geom.AddPoint(p2, normal);
-
-				indices.push_back(geom.numPoints - 2); // Index of p1
-				indices.push_back(geom.numPoints - 1); // Index of p2
-			}
-
-			// Create triangular faces
-			for (size_t j = 0; j < indices.size() - 2; j += 2)
-			{
-				if (j + 3 < indices.size()) // Ensure enough indices for two triangles
-				{
-					// Form two triangles for each quad (p1[j], p2[j], p1[j+1], p2[j+1])
-					// Triangle 1: p1[j], p2[j], p1[j+1]
-					geom.AddFace(indices[j], indices[j + 1], indices[j + 2], -1);
-					// Triangle 2: p2[j], p2[j+1], p1[j+1]
-					geom.AddFace(indices[j + 1], indices[j + 3], indices[j + 2], -1);
-				}
-			}
-		}
-
-		if (buildCaps && profiles.size() >= 2)
-		{
-			// Process the first and last profiles for caps
-			for (size_t capIdx = 0; capIdx < profiles.size(); capIdx += profiles.size() - 1)
-			{
-				std::vector<glm::dvec3>& profile = profiles[capIdx];
-				if (profile.size() < 3) // Need at least 3 points for a polygon
-				{
-					continue;
-				}
-
-				// Convert profile to std::vector<Point> for bestProjection
-				std::vector<Point> poly3D;
-				for (const auto& p : profile)
-				{
-					poly3D.push_back({ p.x, p.y, p.z });
-				}
-
-				// Determine the best projection plane
-				Projection proj = bestProjection(poly3D);
-
-				// Convert profile to std::vector<std::vector<Point>> for projectTo2D
-				std::vector<std::vector<Point>> poly3DVec = { poly3D };
-
-				// Project to 2D
-				std::vector<std::vector<Point>> poly2D = projectTo2D(poly3DVec, proj);
-
-				// Convert to std::vector<std::vector<std::array<double, 2>>> for earcut
-				std::vector<std::vector<std::array<double, 2>>> polygon(1);
-				for (const auto& pt : poly2D[0])
-				{
-					polygon[0].push_back({ pt[0], pt[1] });
-				}
-
-				// Run earcut triangulation (assuming mapbox/earcut.hpp is included)
-				std::vector<uint32_t> capIndices = mapbox::earcut<uint32_t>(polygon);
-
-				// Compute average normal for the cap
-				glm::dvec3 avgNormal(0.0);
-				for (size_t i = 0; i < profile.size(); ++i)
-				{
-					glm::dvec3 p1 = profile[i];
-					glm::dvec3 p2 = profile[(i + 1) % profile.size()];
-					glm::dvec3 edge = p2 - p1;
-					glm::dvec3 crossVec = glm::cross(edge, glm::dvec3(0.0, 0.0, 1.0));
-					if (glm::length(crossVec) > eps)
-					{
-						avgNormal += glm::normalize(crossVec);
-					}
-				}
-				if (glm::length(avgNormal) < eps)
-				{
-					avgNormal = glm::dvec3(0.0, 0.0, 1.0);
-				}
-				else
-				{
-					avgNormal = glm::normalize(avgNormal);
-				}
-
-				// Add cap points to geometry with appropriate normal
-				uint32_t baseIndex = geom.numPoints;
-				for (const auto& p : profile)
-				{
-					// Use reversed normal for first cap (outward facing)
-					glm::dvec3 normal = (capIdx == 0) ? -avgNormal : avgNormal;
-					geom.AddPoint(p, normal);
-				}
-
-				// Add triangular faces for the cap
-				for (size_t i = 0; i < capIndices.size(); i += 3)
-				{
-					uint32_t i0 = baseIndex + capIndices[i];
-					uint32_t i1 = baseIndex + capIndices[i + 1];
-					uint32_t i2 = baseIndex + capIndices[i + 2];
-					// Reverse indices for first cap to ensure correct winding
-					if (capIdx == 0)
-						geom.AddFace(i0, i2, i1, UINT32_MAX);
-					else
-						geom.AddFace(i0, i1, i2, UINT32_MAX);
-				}
-			}
-		}
-		return geom;
-	}
+    inline Geometry SectionedSurface(std::vector<std::vector<glm::dvec3>> profiles, bool buildCaps, double eps = 0.0)
+    {
+        std::vector<std::vector<std::vector<glm::dvec3>>> sections;
+        for (auto& profile : profiles) sections.push_back({std::move(profile)});
+        return SectionedSurfaceRings(std::move(sections), buildCaps, eps);
+    }
 
 	inline Curve GetRectangleCurve(double xdim, double ydim, glm::dmat4 placement = glm::dmat4(1), int numSegments = 12, double radius = 0)
 	{
@@ -1405,7 +1408,7 @@ namespace bimGeometry
 			double halfX = xdim / 2;
 			double halfY = ydim / 2;
 
-			// can't use glm::dvec3 - Sample3_ArchiCAD25 fails
+			// can't use glm::dvec3 - a sample model fails
 			glm::dvec2 bl = glm::dvec2(-halfX, -halfY);
 			glm::dvec2 br = glm::dvec2(halfX, -halfY);
 
@@ -1431,7 +1434,7 @@ namespace bimGeometry
 			double halfX = xdim / 2;
 			double halfY = ydim / 2;
 
-			// can't use glm::dvec3 - Sample3_ArchiCAD25 fails
+			// can't use glm::dvec3 - a sample model fails
 			glm::dvec2 bl = glm::dvec2(-halfX + radius, -halfY + radius);
 			glm::dvec2 br = glm::dvec2(halfX - radius, -halfY + radius);
 			glm::dvec2 tl = glm::dvec2(-halfX + radius, halfY - radius);
@@ -1550,7 +1553,7 @@ namespace bimGeometry
 		return c;
 	}
 
-	inline Curve GetUShapedCurve(double depth, double flangeWidth, double webThickness, double flangeThickness, double filletRadius, double edgeRadius, double flangeSlope, glm::dmat4 placement = glm::dmat4(1))
+	inline Curve GetUShapedCurve(double depth, double flangeWidth, double webThickness, double flangeThickness, [[maybe_unused]] double filletRadius, [[maybe_unused]] double edgeRadius, double flangeSlope, glm::dmat4 placement = glm::dmat4(1))
 	{
 		Curve c;
 
@@ -1586,13 +1589,12 @@ namespace bimGeometry
 		return c;
 	}
 
-	inline Curve GetLShapedCurve(double width, double depth, double thickness, bool hasFillet, double filletRadius, double edgeRadius, double legSlope, int numSegments = 12, glm::dmat4 placement = glm::dmat4(1))
+	inline Curve GetLShapedCurve(double width, double depth, double thickness, bool hasFillet, [[maybe_unused]] double filletRadius, [[maybe_unused]] double edgeRadius, [[maybe_unused]] double legSlope, int numSegments = 12, glm::dmat4 placement = glm::dmat4(1))
 	{
 		Curve c;
 
 		double hw = width / 2;
 		double hd = depth / 2;
-		double hweb = thickness / 2;
 
 		c.points.push_back(placement * glm::dvec4(-hw, +hd, 0, 1));
 		c.points.push_back(placement * glm::dvec4(-hw, -hd, 0, 1));
@@ -1653,35 +1655,35 @@ namespace bimGeometry
 		return c;
 	}
 
-	inline Curve GetTShapedCurve(double width, double depth, double thickness, bool hasFillet, double filletRadius, double edgeRadius, double legSlope, glm::dmat4 placement = glm::dmat4(1))
+	inline Curve GetTShapedCurve(double width, double depth, double webThickness, double flangeThickness, bool hasFillet, [[maybe_unused]] double filletRadius, [[maybe_unused]] double edgeRadius, [[maybe_unused]] double legSlope, glm::dmat4 placement = glm::dmat4(1))
 	{
 		Curve c;
 
 		double hw = width / 2;
 		double hd = depth / 2;
-		double hweb = thickness / 2;
+		double hweb = webThickness / 2;
 
 		c.points.push_back(placement * glm::dvec4(hw, hd, 0, 1));
 
 		if (hasFillet)
 		{
 			// TODO: Create interpolation and sloped lines
-			c.points.push_back(placement * glm::dvec4(hw, hd - thickness, 0, 1));
-			c.points.push_back(placement * glm::dvec4(hweb, hd - thickness, 0, 1));
+			c.points.push_back(placement * glm::dvec4(hw, hd - flangeThickness, 0, 1));
+			c.points.push_back(placement * glm::dvec4(hweb, hd - flangeThickness, 0, 1));
 			c.points.push_back(placement * glm::dvec4(hweb, -hd, 0, 1));
 			c.points.push_back(placement * glm::dvec4(-hweb, -hd, 0, 1));
-			c.points.push_back(placement * glm::dvec4(-hweb, hd - thickness, 0, 1));
-			c.points.push_back(placement * glm::dvec4(-hw, hd - thickness, 0, 1));
+			c.points.push_back(placement * glm::dvec4(-hweb, hd - flangeThickness, 0, 1));
+			c.points.push_back(placement * glm::dvec4(-hw, hd - flangeThickness, 0, 1));
 			c.points.push_back(placement * glm::dvec4(-hw, hd, 0, 1));
 		}
 		else
 		{
-			c.points.push_back(placement * glm::dvec4(hw, hd - thickness, 0, 1));
-			c.points.push_back(placement * glm::dvec4(hweb, hd - thickness, 0, 1));
+			c.points.push_back(placement * glm::dvec4(hw, hd - flangeThickness, 0, 1));
+			c.points.push_back(placement * glm::dvec4(hweb, hd - flangeThickness, 0, 1));
 			c.points.push_back(placement * glm::dvec4(hweb, -hd, 0, 1));
 			c.points.push_back(placement * glm::dvec4(-hweb, -hd, 0, 1));
-			c.points.push_back(placement * glm::dvec4(-hweb, hd - thickness, 0, 1));
-			c.points.push_back(placement * glm::dvec4(-hw, hd - thickness, 0, 1));
+			c.points.push_back(placement * glm::dvec4(-hweb, hd - flangeThickness, 0, 1));
+			c.points.push_back(placement * glm::dvec4(-hw, hd - flangeThickness, 0, 1));
 			c.points.push_back(placement * glm::dvec4(-hw, hd, 0, 1));
 		}
 
@@ -1695,7 +1697,7 @@ namespace bimGeometry
 		return c;
 	}
 
-	inline Curve GetCShapedCurve(double width, double depth, double girth, double thickness, bool hasFillet, double filletRadius, glm::dmat4 placement = glm::dmat4(1))
+	inline Curve GetCShapedCurve(double width, double depth, double girth, double thickness, bool hasFillet, [[maybe_unused]] double filletRadius, glm::dmat4 placement = glm::dmat4(1))
 	{
 		Curve c;
 
@@ -1734,7 +1736,7 @@ namespace bimGeometry
 		return c;
 	}
 
-	inline Curve GetZShapedCurve(double depth, double flangeWidth, double webThickness, double flangeThickness, double filletRadius, double edgeRadius, glm::dmat4 placement = glm::dmat4(1))
+	inline Curve GetZShapedCurve(double depth, double flangeWidth, double webThickness, double flangeThickness, [[maybe_unused]] double filletRadius, [[maybe_unused]] double edgeRadius, glm::dmat4 placement = glm::dmat4(1))
 	{
 		Curve c;
 		double hw = flangeWidth / 2;
@@ -1764,7 +1766,7 @@ namespace bimGeometry
 	{
 		double halfX = bottomXDim / 2;
 		double halfY = yDim / 2;
-		// can't use glm::dvec3 - Sample3_ArchiCAD25 fails
+		// can't use glm::dvec3 - a sample model fails
 		glm::dvec2 bl = placement * glm::dvec4(-halfX, -halfY, 0, 1);
 		glm::dvec2 br = placement * glm::dvec4(halfX, -halfY, 0, 1);
 

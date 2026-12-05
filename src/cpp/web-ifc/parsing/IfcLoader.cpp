@@ -41,42 +41,44 @@ namespace webifc::parsing {
      std::vector<uint32_t> ret;
      for (size_t i=0; i < _headerLines.size();i++)
      {
-        if (_headerLines[i]->ifcType==type) ret.push_back(i);
+        if (_headerLines[i].ifcType==type) ret.push_back(i);
      }
      return ret;
    }
    
-   void IfcLoader::LoadFile(const std::function<uint32_t(char *, size_t, size_t)> &requestData)
+   bool IfcLoader::LoadFile(const std::function<uint32_t(char *, size_t, size_t)> &requestData)
    { 
-     _tokenStream->SetTokenSource(requestData);
+     if (!_tokenStream->SetTokenSource(requestData)) return false;
      ParseLines();
+     return true;
    }
 
-   IFC_SCHEMA IfcLoader::GetSchema() const
-   { 
-      auto line = GetHeaderLinesWithType(schema::FILE_SCHEMA)[0];
-      MoveToHeaderLineArgument(line, 0);
-      auto schemas = _schemaManager.GetAvailableSchemas();
-
-      while (!_tokenStream->IsAtEnd()) {
-          IfcTokenType t = static_cast<IfcTokenType>(_tokenStream->Read<char>());
-          if (t == IfcTokenType::LINE_END) break;
-          if (t == IfcTokenType::LABEL) 
-          {
-            std::string_view schemaName = _tokenStream->ReadString();
-            for (size_t i = 0; i < schemas.size();i++) 
-            {
-              if (_schemaManager.GetSchemaName(schemas[i]) == schemaName) return schemas[i];
-            }
-          }
+IFC_SCHEMA IfcLoader::GetSchema() const
+{ 
+   auto lines = GetHeaderLinesWithType(schema::FILE_SCHEMA);
+   if (lines.empty()) return IFC2X3;
+   MoveToHeaderLineArgument(lines[0], 0);
+   const auto& maps = _schemaManager.GetAvailableSchemaMaps();
+   for (uint32_t offset : GetSetArgument())
+   {
+      IfcTokenType t = GetTokenType(offset);
+      if (t != IfcTokenType::STRING && t != IfcTokenType::LABEL) continue;
+      StepBack();
+      std::string_view name = GetStringArgument();
+      if (maps.contains(name)) name = maps.at(name);
+      for (IFC_SCHEMA s : _schemaManager.GetAvailableSchemas())
+      {
+         if (_schemaManager.GetSchemaName(s) == name) return s;
       }
-      return IFC2X3;
    }
+   return IFC2X3;
+}
    
-   void IfcLoader::LoadFile(std::istream &requestData)
+   bool IfcLoader::LoadFile(std::istream &requestData)
    { 
-     _tokenStream->SetTokenSource(requestData);
+     if (!_tokenStream->SetTokenSource(requestData)) return false;
      ParseLines();
+     return true;
    }
    
    void IfcLoader::SaveFile(const std::function<void(char *, size_t)> &outputData, bool orderLinesByExpressID) const
@@ -94,20 +96,20 @@ namespace webifc::parsing {
       uint32_t linesWritten = 0;
       for (uint8_t z=0; z < 2; z++)
       {
-        std::vector<IfcLine*>* currentLines;
-        if(z==0) currentLines= (std::vector<IfcLine*>*) &_headerLines;
+        std::vector<IfcLine>* currentLines;
+        if(z==0) currentLines= (std::vector<IfcLine>*) &_headerLines;
         else {
-          currentLines =  new std::vector<IfcLine*>();
+          currentLines =  new std::vector<IfcLine>();
           std::transform( _lines.begin(), _lines.end(), std::back_inserter( *currentLines ), [](auto &kv){ return kv.second;}  );
         }
 		if (orderLinesByExpressID) {
 			// Sort based on tapeOffset, which preserves the order by which the lines have been pushed
-			std::sort(currentLines->begin(), currentLines->end(), [](const IfcLine* a, const IfcLine* b) { return a->tapeOffset < b->tapeOffset; });
+			std::sort(currentLines->begin(), currentLines->end(), [](const IfcLine& a, const IfcLine& b) { return a.tapeOffset < b.tapeOffset; });
 		}
         for(uint32_t i=0; i < currentLines->size();i++)
         {
        
-          IfcLine * line = (*currentLines)[i];
+          IfcLine * line = &(*currentLines)[i];
 
           if (line->ifcType == 0) continue;
           _tokenStream->MoveTo(line->tapeOffset);
@@ -155,10 +157,15 @@ namespace webifc::parsing {
                 output << ")";
                 break;
               }
+              case IfcTokenType::BINARY:
+              {
+                output << '\"' << _tokenStream->ReadBinaryString() << '\"';
+                break;
+              }
               case IfcTokenType::STRING:
               {
                 output << "'";
-                p21encode(_tokenStream->ReadString(),output);
+                output << _tokenStream->ReadString();
                 output << "'";
                 break;
               }
@@ -227,6 +234,7 @@ namespace webifc::parsing {
   
    void IfcLoader::ParseLines() 
    {
+      ++_revision;
   			_lines.reserve(_tokenStream->GetNoLines());
         uint32_t currentIfcType = 0;
   			uint32_t currentExpressID = 0;
@@ -240,9 +248,9 @@ namespace webifc::parsing {
   				{
             if (currentIfcType !=0)
   					{
-  						IfcLine* l = new IfcLine();
-  						l->ifcType = currentIfcType;
-  						l->tapeOffset = currentTapeOffset;
+  						IfcLine l = IfcLine();
+  						l.ifcType = currentIfcType;
+  						l.tapeOffset = currentTapeOffset;
   						if(currentIfcType == webifc::schema::FILE_DESCRIPTION || currentIfcType == webifc::schema::FILE_NAME || currentIfcType == webifc::schema::FILE_SCHEMA )
               {
                 _headerLines.push_back(l);
@@ -264,12 +272,13 @@ namespace webifc::parsing {
   				case IfcTokenType::SET_BEGIN:
   				case IfcTokenType::SET_END:
   					break;
+				case IfcTokenType::BINARY:
   				case IfcTokenType::STRING:
           case IfcTokenType::REAL:
           case IfcTokenType::INTEGER:
   				case IfcTokenType::ENUM:
   				{
-  					auto size = _tokenStream->Read<uint16_t>();
+  					auto size = _tokenStream->ReadLength(t);
             _tokenStream->Forward(size);
   					break;
   				}
@@ -315,14 +324,12 @@ namespace webifc::parsing {
           return 0;
       }
 
-      return lineIt->second->ifcType;
+      return lineIt->second.ifcType;
    }
    
    IfcLoader::~IfcLoader()
    { 
       delete _tokenStream;
-      for (const auto & [key, value] : _lines) delete value;
-      for (size_t i=0; i < _headerLines.size();i++) delete _headerLines[i];
       _lines.clear();
       _headerLines.clear();
    }
@@ -331,13 +338,13 @@ namespace webifc::parsing {
    {
        const auto lineIt = _lines.find(expressID);
        if (lineIt == _lines.end()) return;
-       _tokenStream->MoveTo(lineIt->second->tapeOffset);
+       _tokenStream->MoveTo(lineIt->second.tapeOffset);
        ArgumentOffset(argumentIndex);
    }
    
    void IfcLoader::MoveToHeaderLineArgument(const uint32_t lineID, const uint32_t argumentIndex) const
    { 
-     _tokenStream->MoveTo(_headerLines[lineID]->tapeOffset);
+     _tokenStream->MoveTo(_headerLines[lineID].tapeOffset);
    	 ArgumentOffset(argumentIndex);	
    }
    
@@ -345,6 +352,12 @@ namespace webifc::parsing {
    { 
    	 _tokenStream->Read<char>(); // string type
      return _tokenStream->ReadString();
+   }
+
+   std::string_view IfcLoader::GetBinaryArgument() const
+   {
+   	 _tokenStream->Read<char>(); // binary type
+     return _tokenStream->ReadBinaryString();
    }
 
    std::string IfcLoader::GetDecodedStringArgument() const
@@ -364,7 +377,7 @@ namespace webifc::parsing {
       Push((void*)numberString.c_str(), numberString.size());        
    }
 
-   void IfcLoader::PushInt(int input)
+   void IfcLoader::PushInt(int64_t input)
    {
     std::string numberString = std::to_string(input);
     uint16_t length = numberString.size();
@@ -375,7 +388,7 @@ namespace webifc::parsing {
    double IfcLoader::GetDoubleArgument() const
    { 
       std::string_view str = GetStringArgument();
-      double number_value;
+      double number_value = 0;
       fast_float::from_chars(str.data(), str.data() + str.size(), number_value);
       return number_value;
    }
@@ -385,13 +398,13 @@ namespace webifc::parsing {
       return GetStringArgument();
    }
 
-   long IfcLoader::GetIntArgument() const
+   int64_t IfcLoader::GetIntArgument() const
    {
        std::string_view str = GetStringArgument();
        return std::stoll(std::string(str));
    }
 
-  long IfcLoader::GetIntArgument(const uint32_t tapeOffset) const
+  int64_t IfcLoader::GetIntArgument(const uint32_t tapeOffset) const
   {
     _tokenStream->MoveTo(tapeOffset);
     return GetIntArgument();
@@ -403,7 +416,7 @@ namespace webifc::parsing {
       uint32_t prevLine = 0;
       uint32_t pos = _tokenStream->GetReadOffset();
       for (const auto & [key, value] : _lines) {
-         if (value->tapeOffset > pos) break;
+         if (value.tapeOffset > pos) break;
          prevLine = key;
       }
       return prevLine;
@@ -433,34 +446,40 @@ namespace webifc::parsing {
 
   void IfcLoader::RemoveLine(const uint32_t expressID)
   {
-      _lines.erase(expressID);
+      ++_revision;
+      const auto lineIt = _lines.find(expressID);
+      if (lineIt == _lines.end()) return;
+      std::erase(_ifcTypeToExpressID[lineIt->second.ifcType], expressID);
+      _lines.erase(lineIt);
   }
   
   void IfcLoader::UpdateLineTape(const uint32_t expressID, const uint32_t type, const uint32_t start)
   {
+      ++_revision;
       const auto lineIt = _lines.find(expressID);
       if (lineIt == _lines.end()) {
         // create line object
-  		IfcLine * line = new IfcLine();
+  		IfcLine line = IfcLine();
   		// fill line data
-  		line->ifcType = type;
-        line->tapeOffset = start;
+  		line.ifcType = type;
+        line.tapeOffset = start;
         //place in vector
         _lines[expressID]=line;
   		_ifcTypeToExpressID[type].push_back(expressID);
         _maxExpressId = std::max(expressID, _maxExpressId);
       }
       else {
-          _lines[expressID]->tapeOffset = start;
+          _lines[expressID].tapeOffset = start;
       }
   }
 
   void IfcLoader::AddHeaderLineTape(const uint32_t type, const uint32_t start)
   {
+      ++_revision;
     
-      IfcLine *l = new IfcLine();
-      l->ifcType = type;
-      l->tapeOffset = start;
+      IfcLine l = IfcLine();
+      l.ifcType = type;
+      l.tapeOffset = start;
       _headerLines.push_back(l);
   }
   
@@ -508,10 +527,24 @@ namespace webifc::parsing {
      std::vector<uint32_t> tapeOffsets;
      tapeOffsets.reserve(4);
 
-     _tokenStream->Read<char>(); // set begin
+     // The cursor must be on the SET_BEGIN of the list. Anything else (a reference,
+     // an empty list, a line end left behind by a missing line) is not a list.
+     if (GetTokenType() != IfcTokenType::SET_BEGIN)
+     {
+         StepBack();
+         spdlog::error("[GetSetArgument()] expected set begin {}", GetCurrentLineExpressID());
+         return tapeOffsets;
+     }
      int depth = 1;
      while (depth > 0)
      {
+         // A list never spans lines and the tape ends with the last line:
+         // stop at either, so a malformed list cannot walk past the end of the tape.
+         if (_tokenStream->IsAtEnd())
+         {
+             spdlog::error("[GetSetArgument()] unexpected end of file {}", GetCurrentLineExpressID());
+             break;
+         }
          uint32_t offset = _tokenStream->GetReadOffset();
          IfcTokenType t = static_cast<IfcTokenType>(_tokenStream->Read<char>());
 
@@ -522,17 +555,22 @@ namespace webifc::parsing {
          case IfcTokenType::SET_END:
              depth--;
              break;
+         case IfcTokenType::LINE_END:
+             StepBack();
+             spdlog::error("[GetSetArgument()] unterminated list {}", GetCurrentLineExpressID());
+             return tapeOffsets;
          case IfcTokenType::REF:
              tapeOffsets.push_back(offset);
              _tokenStream->Read<uint32_t>();
              break;
+         case IfcTokenType::BINARY:
          case IfcTokenType::STRING:
          case IfcTokenType::INTEGER:
          case IfcTokenType::REAL:
          case IfcTokenType::LABEL:
          case IfcTokenType::ENUM: {
              tapeOffsets.push_back(offset);
-             uint16_t length = _tokenStream->Read<uint16_t>();
+             size_t length = _tokenStream->ReadLength(t);
              _tokenStream->Forward(length);
              break;
          }
@@ -548,16 +586,34 @@ namespace webifc::parsing {
    const std::vector<std::vector<uint32_t>> IfcLoader::GetSetListArgument() const
    { 
      std::vector<std::vector<uint32_t>> tapeOffsets;
-   	 _tokenStream->Read<char>(); // set begin
+   	 // The cursor must be on the SET_BEGIN of the list (see GetSetArgument)
+   	 if (GetTokenType() != IfcTokenType::SET_BEGIN)
+   	 {
+   	 	StepBack();
+   	 	spdlog::error("[GetSetListArgument()] expected set begin {}", GetCurrentLineExpressID());
+   	 	return tapeOffsets;
+   	 }
    	 int depth = 1;
    	 std::vector<uint32_t> tempSet;
 
      	while (true)
      	{
+     		// Bounded by the end of the tape and by the end of the line (see GetSetArgument)
+     		if (_tokenStream->IsAtEnd())
+     		{
+     			spdlog::error("[GetSetListArgument()] unexpected end of file {}", GetCurrentLineExpressID());
+     			break;
+     		}
      		uint32_t offset = _tokenStream->GetReadOffset();
      		IfcTokenType t = static_cast<IfcTokenType>(_tokenStream->Read<char>());
 
-     		if (t == IfcTokenType::SET_BEGIN)
+     		if (t == IfcTokenType::LINE_END)
+     		{
+     			StepBack();
+     			spdlog::error("[GetSetListArgument()] unterminated list {}", GetCurrentLineExpressID());
+     			break;
+     		}
+     		else if (t == IfcTokenType::SET_BEGIN)
      		{
      			tempSet = std::vector<uint32_t>();
      			depth++;
@@ -579,9 +635,9 @@ namespace webifc::parsing {
      			{
      				_tokenStream->Read<uint32_t>();
      			}
-     			else if (t == IfcTokenType::STRING || t == IfcTokenType::INTEGER || t == IfcTokenType::REAL || t == IfcTokenType::LABEL || t == IfcTokenType::ENUM)
+			else if (t == IfcTokenType::BINARY || t == IfcTokenType::STRING || t == IfcTokenType::INTEGER || t == IfcTokenType::REAL || t == IfcTokenType::LABEL || t == IfcTokenType::ENUM)
      			{
-     				uint16_t length = _tokenStream->Read<uint16_t>();
+     				size_t length = _tokenStream->ReadLength(t);
      				_tokenStream->Forward(length);
      			}
      			else
@@ -615,14 +671,23 @@ namespace webifc::parsing {
    			}
    		}
 
+   		// The argument does not exist: stop at the end of the tape (see GetSetArgument)
+   		if (_tokenStream->IsAtEnd())
+   		{
+   			spdlog::error("[ArgumentOffset()] unexpected end of file {}", GetCurrentLineExpressID());
+   			return;
+   		}
+
    		IfcTokenType t = static_cast<IfcTokenType>(_tokenStream->Read<char>());
 
    		switch (t)
    		{
    		case IfcTokenType::LINE_END:
    		{
+   			// Fewer arguments than requested: do not continue into the next line
+   			StepBack();
    			spdlog::error("[ArgumentOffset()] unexpected line end {}", GetCurrentLineExpressID());
-   			break;
+   			return;
    		}
    		case IfcTokenType::UNKNOWN:
    		case IfcTokenType::EMPTY:
@@ -637,13 +702,14 @@ namespace webifc::parsing {
    				return;
    			}
    			break;
+		case IfcTokenType::BINARY:
    		case IfcTokenType::STRING:
    		case IfcTokenType::ENUM:
    		case IfcTokenType::LABEL:
       case IfcTokenType::INTEGER:
       case IfcTokenType::REAL:
    		{
-   			uint16_t length = _tokenStream->Read<uint16_t>();
+   			size_t length = _tokenStream->ReadLength(t);
    			_tokenStream->Forward(length);
    			break;
    		}
@@ -662,7 +728,7 @@ namespace webifc::parsing {
    {
       const auto lineIt = _lines.find(expressID);
       if (lineIt == _lines.end()) return 0;
-      _tokenStream->MoveTo(lineIt->second->tapeOffset);
+      _tokenStream->MoveTo(lineIt->second.tapeOffset);
       _tokenStream->Read<char>();
       _tokenStream->Read<uint32_t>();
       _tokenStream->Read<char>();
@@ -672,6 +738,7 @@ namespace webifc::parsing {
       uint32_t noArguments = 0;
 
        while (true) {
+        if (_tokenStream->IsAtEnd()) return noArguments;
         IfcTokenType t = static_cast<IfcTokenType>(_tokenStream->Read<char>());
         if (t == SET_END || t==LINE_END) return noArguments;
         if (t == UNKNOWN || t==EMPTY) {
@@ -685,8 +752,8 @@ namespace webifc::parsing {
 		      continue;
 
         }
-        if (t == IfcTokenType::STRING || t == IfcTokenType::INTEGER || t == IfcTokenType::REAL || t == IfcTokenType::LABEL || t == IfcTokenType::ENUM) {
-          uint16_t length = _tokenStream->Read<uint16_t>();
+        if (t == IfcTokenType::BINARY || t == IfcTokenType::STRING || t == IfcTokenType::INTEGER || t == IfcTokenType::REAL || t == IfcTokenType::LABEL || t == IfcTokenType::ENUM) {
+          size_t length = _tokenStream->ReadLength(t);
           _tokenStream->Forward(length);
           noArguments++;
           if (t==IfcTokenType::LABEL) GetSetArgument();
@@ -707,7 +774,7 @@ namespace webifc::parsing {
        const auto lineIt = _lines.find(expressID);
        if (lineIt == _lines.end()) return;
 
-        _tokenStream->MoveTo(lineIt->second->tapeOffset);
+        _tokenStream->MoveTo(lineIt->second.tapeOffset);
    	    ArgumentOffset(argumentIndex);
    }
    
@@ -756,7 +823,7 @@ namespace webifc::parsing {
       return new IfcLoader(_maxExpressId, _lineWriterBuffer,_schemaManager,  _tokenStream->Clone(), _lines, _headerLines, _ifcTypeToExpressID);
     }
 
-    IfcLoader::IfcLoader(uint32_t maxExpressId,uint32_t lineWriterBuffer, const schema::IfcSchemaManager &schemaManager, IfcTokenStream * tokenStream, std::unordered_map<uint32_t,IfcLine*> &lines, std::vector<IfcLine*> &headerLines,std::unordered_map<uint32_t, std::vector<uint32_t>> &ifcTypeToExpressID)
+    IfcLoader::IfcLoader(uint32_t maxExpressId,uint32_t lineWriterBuffer, const schema::IfcSchemaManager &schemaManager, IfcTokenStream * tokenStream, ankerl::unordered_dense::map<uint32_t, IfcLine> &lines, std::vector<IfcLine> &headerLines,std::unordered_map<uint32_t, std::vector<uint32_t>> &ifcTypeToExpressID)
       : _maxExpressId(maxExpressId) , _lineWriterBuffer(lineWriterBuffer), _schemaManager(schemaManager), _tokenStream(tokenStream), _lines(lines) , _headerLines(headerLines), _ifcTypeToExpressID(ifcTypeToExpressID)
     {}
     

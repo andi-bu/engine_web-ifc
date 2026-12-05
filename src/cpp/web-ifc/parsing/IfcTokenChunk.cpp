@@ -4,6 +4,8 @@
  
 
 #include "IfcTokenStream.h"
+#include "StepBinary.h"
+#include <spdlog/spdlog.h>
 
 namespace webifc::parsing
 {
@@ -29,46 +31,12 @@ namespace webifc::parsing
     return Clear(false);
   }
   
-  size_t IfcTokenStream::IfcTokenChunk::GetTokenRef()
-  {
-    return _startRef;
-  }
-  
-  size_t IfcTokenStream::IfcTokenChunk::TokenSize()
-  {
-    return _currentSize;
-  }
-  
-  bool IfcTokenStream::IfcTokenChunk::IsLoaded() 
-  {
-    return _loaded;
-  }
-
-  size_t IfcTokenStream::IfcTokenChunk::GetMaxSize() 
-  {
-    return _chunkSize;
-  }
-  
   std::string_view IfcTokenStream::IfcTokenChunk::ReadString(const size_t ptr,const size_t size) 
   {
   		if (!_loaded) Load();
       return std::string_view((char*)_chunkData+ptr,size);
   }
-  
-  void IfcTokenStream::IfcTokenChunk::Push(void *v, const size_t size)
-  {
-      if (_chunkData == nullptr) _chunkData =  new uint8_t[_chunkSize];
-      _currentSize+=size;
-      if (_currentSize > _chunkSize) {
-          uint8_t * tmp = _chunkData;
-          _chunkData = new uint8_t[_currentSize];
-          std::memcpy(_chunkData, tmp, _currentSize-size);
-          _chunkSize = _currentSize;
-          delete[] tmp;
-      }
-      std::memcpy(_chunkData + _currentSize - size, v, size);
-  }
-  
+    
   void IfcTokenStream::IfcTokenChunk::Load()
   {
       _chunkData = new uint8_t[_chunkSize];
@@ -93,15 +61,27 @@ namespace webifc::parsing
           temp.clear();
           // apparently I dont fully understand strings in IFC yet
           // this example from uptown shows that escaping is not used: 'Type G5 - 800kg/m\X2\00B2\X0\';
-          // this example from revit shows that double quotes are used as one quote: 'RPC Tree - Deciduous:Scarlet Oak - 42'':946835'
+          // this example from a real model shows that double quotes are used as one quote: 'RPC Tree - Deciduous:Scarlet Oak - 42'':946835'
           // turns out this is just part of ISO 10303-21, thanks ottosson!
           while (true)
           {
+            if (_fileStream->IsAtEnd()) { _parseFailed = true; spdlog::error("Unterminated STEP string"); return; }
   
             temp.push_back(_fileStream->Get());
             // if its a quote, maybe its the end of the string
             if (_fileStream->Get() == '\'')
             {
+              // ISO 10303-21: \S\c encodes a single character c with high bit set.
+              // If c happens to be an apostrophe, it is NOT a string terminator.
+              size_t sz = temp.size();
+              if (sz >= 4 &&
+                  temp[sz - 4] == '\\' &&
+                  (temp[sz - 3] == 'S' || temp[sz - 3] == 's') &&
+                  temp[sz - 2] == '\\')
+              {
+                _fileStream->Forward();
+                continue;
+              }
               // if there's another quote behind it, its not
               _fileStream->Forward();
               if (_fileStream->Get() == '\'')
@@ -122,6 +102,32 @@ namespace webifc::parsing
           Push<uint16_t>(temp.size());
           if (temp.size() > 0) Push(temp.data(),temp.size());
         } 
+        else if (c == '"')
+        {
+          temp.clear();
+          _fileStream->Forward();
+          while (!_fileStream->IsAtEnd() && _fileStream->Get() != '"')
+          {
+            const char digit = _fileStream->Get();
+            if (BinaryHexDigit(digit) < 0 || temp.size() == MAX_BINARY_LENGTH)
+            {
+              spdlog::error("Invalid STEP binary digit or value is too long");
+              _parseFailed = true;
+              return;
+            }
+            temp.push_back(CanonicalBinaryDigit(digit));
+            _fileStream->Forward();
+          }
+          if (_fileStream->IsAtEnd() || !IsValidStepBinary(std::string_view(temp.data(), temp.size())))
+          {
+            spdlog::error("Invalid or unterminated STEP binary value");
+            _parseFailed = true;
+            return;
+          }
+          Push<uint8_t>(IfcTokenType::BINARY);
+          Push<BinaryLength>(static_cast<BinaryLength>(temp.size()));
+          Push(temp.data(), temp.size());
+        }
         else if (c == '#')
         {
           _fileStream->Forward();
@@ -146,7 +152,8 @@ namespace webifc::parsing
             _fileStream->Forward();
 
             // comment
-            while (!(_fileStream->Prev() == '*' && _fileStream->Get() == '/')) _fileStream->Forward();
+            while (!_fileStream->IsAtEnd() && !(_fileStream->Prev() == '*' && _fileStream->Get() == '/')) _fileStream->Forward();
+            if (_fileStream->IsAtEnd()) { _parseFailed = true; spdlog::error("Unterminated STEP comment"); return; }
   
           }
           else Push<uint8_t>(IfcTokenType::UNKNOWN);
@@ -180,6 +187,7 @@ namespace webifc::parsing
           char c = _fileStream->Get();
           while ( c != '.')
           {
+            if (_fileStream->IsAtEnd()) { _parseFailed = true; spdlog::error("Unterminated STEP enumeration"); return; }
             temp.push_back(c);
             _fileStream->Forward();
             c = _fileStream->Get();

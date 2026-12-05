@@ -43,7 +43,7 @@ namespace bimGeometry
         }
         if(pType == 3)
         {
-            profile = bimGeometry::GetTShapedCurve(width, depth, thickness, hasFillet, filletRadius, radius, slope, _placement);
+            profile = bimGeometry::GetTShapedCurve(width, depth, thickness, flangeThickness, hasFillet, filletRadius, radius, slope, _placement);
         }
         if(pType == 4)
         {
@@ -55,7 +55,7 @@ namespace bimGeometry
         }
 
 
-        for (int r = 0; r <  profile.points.size(); r++)
+        for (size_t r = 0; r <  profile.points.size(); r++)
         {
             buffers.AddPoint( profile.points[r]);
         }
