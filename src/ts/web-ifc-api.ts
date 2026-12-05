@@ -1240,8 +1240,13 @@ export class IfcAPI {
     modelID: number,
     expressIDs: ArrayLike<number>
   ): Array<RawLineData> {
-    const { tokens, strings } = this.wasmModule.GetLinesTokens(modelID, expressIDs);
-    const table = new TextDecoder().decode(strings).split("\0");
+    const { tokens, strings, offsets } = this.wasmModule.GetLinesTokens(modelID, expressIDs);
+    // Each string decoded on its own: decoding the whole table at once would store every string
+    // two bytes per character as soon as one of them has a character above U+00FF.
+    const decoder = new TextDecoder();
+    const table: string[] = new Array(offsets.length - 1);
+    for (let i = 0; i < table.length; i++)
+      table[i] = decoder.decode(strings.subarray(offsets[i], offsets[i + 1]));
     let pos = 0;
 
     // mirrors GetArgs in web-ifc-wasm.cpp

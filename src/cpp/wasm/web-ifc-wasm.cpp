@@ -1176,15 +1176,17 @@ emscripten::val GetLines(uint32_t modelID, emscripten::val expressIDs)
     return result;
 }
 
-// Slim bulk transport for GetBulkLines: the tokens GetArgs walks, as one Uint32Array, and every
-// string and real once, in one '\0'-separated UTF-8 table. Per line: expressID, line type, then
-// the arguments. Each token is its IfcTokenType; SET_END closes a list, a label value and a line.
-// LABEL is followed by its typecode and its value tokens; STRING, ENUM, REAL and BINARY by an index
-// into the table; REF by the id; INTEGER by the low and high words of the int64.
+// Slim bulk transport for GetLinesFast: the tokens GetArgs walks, as one Uint32Array, and every
+// string and real once, in one UTF-8 table where string i spans offsets[i] to offsets[i + 1]. Per
+// line: expressID, line type, then the arguments. Each token is its IfcTokenType; SET_END closes a
+// list, a label value and a line. LABEL is followed by its typecode and its value tokens; STRING,
+// ENUM, REAL and BINARY by an index into the table; REF by the id; INTEGER by the low and high
+// words of the int64.
 struct SlimLines
 {
     std::vector<uint32_t> tokens;
     std::string strings;
+    std::vector<uint32_t> offsets = {0};
     std::unordered_map<std::string, uint32_t> indices;
 
     void AddString(std::string_view s)
@@ -1193,7 +1195,7 @@ struct SlimLines
         if (added)
         {
             strings.append(s);
-            strings.push_back('\0');
+            offsets.push_back(static_cast<uint32_t>(strings.size()));
         }
         tokens.push_back(it->second);
     }
@@ -1291,6 +1293,8 @@ emscripten::val GetLinesTokens(uint32_t modelID, emscripten::val expressIDs)
         emscripten::val(emscripten::typed_memory_view(out.tokens.size(), out.tokens.data()))));
     result.set("strings", emscripten::val::global("Uint8Array").new_(
         emscripten::val(emscripten::typed_memory_view(out.strings.size(), reinterpret_cast<const uint8_t *>(out.strings.data())))));
+    result.set("offsets", emscripten::val::global("Uint32Array").new_(
+        emscripten::val(emscripten::typed_memory_view(out.offsets.size(), out.offsets.data()))));
     return result;
 }
 
